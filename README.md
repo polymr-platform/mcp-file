@@ -135,6 +135,7 @@ Notes:
 - Preview mode for `edit_file` is enabled via `_meta.preview` inside `tools/call` params.
 - `tools/list` includes `annotations.preview: true` for tools that support preview.
 - Tools accept `_meta.allowed_scopes` to allow per-call access to additional roots (string or array).
+- `find_files` and `search_files` skip hidden paths by default; set `include_hidden` (config, policy, or per-call) to include them.
 - Binary read tools are implemented but not exposed by default because most model clients cannot reliably consume opaque binary data (e.g. Excel). Enable them with `--enable-binary-read-tools` if needed. We may re-enable/expand for images/audio/video when model support improves.
 
 ### Runtime Policy

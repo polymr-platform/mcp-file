@@ -14,14 +14,20 @@ struct RpcClient {
 
 impl RpcClient {
 	fn spawn(root: &Path) -> Self {
+		Self::spawn_with_env(root, &[])
+	}
+	fn spawn_with_env(root: &Path, envs: &[(&str, &str)]) -> Self {
 		let bin = env!("CARGO_BIN_EXE_mcp-fs");
-		let mut child = Command::new(bin)
+		let mut command = Command::new(bin);
+		command
 			.arg("--root")
 			.arg(root)
 			.stdin(Stdio::piped())
-			.stdout(Stdio::piped())
-			.spawn()
-			.expect("spawn mcp-fs");
+			.stdout(Stdio::piped());
+		for (key, value) in envs {
+			command.env(key, value);
+		}
+		let mut child = command.spawn().expect("spawn mcp-fs");
 		let stdin = child.stdin
 			.take()
 			.expect("stdin");
@@ -553,6 +559,82 @@ fn edit_file_preview_and_apply() {
 	);
 	let current = std::fs::read_to_string(&file).expect("read file");
 	assert!(current.contains("TWO"));
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_match_enabled() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace.txt");
+	write_text(&file, "one\n\t  two\nthree");
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let _ = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace.txt",
+				"edits": [
+					{ "find": "  \ttwo", "replace": "TWO" }
+				]
+			}
+		})
+	);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(current, "one\nTWO\nthree");
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_match_default_off() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-default.txt");
+	write_text(&file, "one\n  two\nthree");
+	let mut client = RpcClient::spawn(root.path());
+	let resp = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-default.txt",
+				"edits": [
+					{ "find": "\ttwo", "replace": "TWO" }
+				]
+			}
+		})
+	);
+	let result = resp.get("result").expect("result");
+	assert_eq!(result.get("isError").and_then(Value::as_bool), Some(true));
+	let message = result.get("structuredContent")
+		.and_then(|content| content.get("message"))
+		.and_then(Value::as_str)
+		.unwrap_or("");
+	assert!(message.contains("find text not found"));
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_match_not_unique() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-unique.txt");
+	write_text(&file, "one\n  two\n\ttwo\nthree");
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let resp = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-unique.txt",
+				"edits": [
+					{ "find": "  \ttwo", "replace": "TWO" }
+				]
+			}
+		})
+	);
+	let result = resp.get("result").expect("result");
+	assert_eq!(result.get("isError").and_then(Value::as_bool), Some(true));
+	let message = result.get("structuredContent")
+		.and_then(|content| content.get("message"))
+		.and_then(Value::as_str)
+		.unwrap_or("");
+	assert!(message.contains("find text not unique"));
 }
 
 #[test]

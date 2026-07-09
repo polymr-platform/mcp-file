@@ -242,6 +242,7 @@ pub struct SearchOptions {
 	pub context: Option<usize>,
 	pub max_bytes: Option<usize>,
 	pub summary_top: Option<usize>,
+	pub include_hidden: bool,
 }
 
 pub async fn rg_search(
@@ -267,7 +268,7 @@ pub async fn rg_search(
 	}
 	let mut searcher = searcher_builder.build();
 	let mut builder = WalkBuilder::new(root);
-	builder.hidden(true);
+	builder.hidden(!options.include_hidden);
 	builder.git_ignore(true);
 	builder.git_global(true);
 	builder.git_exclude(true);
@@ -605,6 +606,7 @@ pub struct FindOptions {
 	pub case_sensitive: CaseSensitivity,
 	pub exclude: Vec<String>,
 	pub full_path: bool,
+	pub include_hidden: bool,
 	pub limit: Option<usize>,
 	pub offset: usize,
 }
@@ -627,7 +629,7 @@ pub async fn find(
 	let mut truncated = false;
 	let mut skipped = 0usize;
 	let mut builder = WalkBuilder::new(root);
-	builder.hidden(true);
+	builder.hidden(!options.include_hidden);
 	builder.git_ignore(true);
 	builder.git_global(true);
 	builder.git_exclude(true);

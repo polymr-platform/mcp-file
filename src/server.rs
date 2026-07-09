@@ -8,6 +8,7 @@ use opentelemetry_otlp::WithExportConfig;
 use opentelemetry_sdk::resource::Resource;
 use opentelemetry_sdk::trace as sdktrace;
 use opentelemetry_semantic_conventions::resource as semconv;
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -102,11 +103,13 @@ struct CallConfig {
 	policy_active: bool,
 	denied_roots: Vec<PathBuf>,
 	find_limit: Option<usize>,
+	include_hidden: bool,
 	search_max_bytes: Option<usize>,
 	search_summary_top: Option<usize>,
 	read_max_bytes: Option<usize>,
 	read_max_line_bytes: Option<usize>,
 	review_on_apply: bool,
+	edit_ignore_whitespace: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -116,12 +119,14 @@ pub struct Config {
 	pub default_root_canon: PathBuf,
 	pub allow_escape: bool,
 	pub find_limit: Option<usize>,
+	pub include_hidden: bool,
 	pub search_max_bytes: Option<usize>,
 	pub search_summary_top: Option<usize>,
 	pub read_max_bytes: Option<usize>,
 	pub read_max_line_bytes: Option<usize>,
 	pub enable_binary_read_tools: bool,
 	pub review_on_apply: bool,
+	pub edit_ignore_whitespace: bool,
 	pub otel_enabled: bool,
 	pub otel_endpoint: String,
 	pub otel_service_name: String,
@@ -142,6 +147,7 @@ pub fn load_config() -> Result<Config> {
 	let mut root: Option<String> = None;
 	let mut allow_escape = false;
 	let mut find_limit: Option<usize> = Some(200);
+	let include_hidden = false;
 	let mut search_max_bytes: Option<usize> = Some(50 * 1024);
 	let mut search_summary_top: Option<usize> = Some(20);
 	let mut read_max_bytes: Option<usize> = Some(50 * 1024);
@@ -149,6 +155,7 @@ pub fn load_config() -> Result<Config> {
 	let mut enable_binary_read_tools = false;
 	let mut allowed_roots_raw: Vec<String> = Vec::new();
 	let mut review_on_apply = true;
+	let mut edit_ignore_whitespace = false;
 	let mut otel_enabled = true;
 	let mut otel_endpoint = String::from("http://127.0.0.1:4317");
 	let mut otel_service_name = String::from("mcp-fs");
@@ -204,6 +211,10 @@ pub fn load_config() -> Result<Config> {
 			"--review-on-apply" => {
 				let value = args.next().ok_or_else(|| anyhow!("--review-on-apply requires a value"))?;
 				review_on_apply = parse_bool(&value, "--review-on-apply")?;
+			}
+			"--edit-ignore-whitespace" => {
+				let value = args.next().ok_or_else(|| anyhow!("--edit-ignore-whitespace requires a value"))?;
+				edit_ignore_whitespace = parse_bool(&value, "--edit-ignore-whitespace")?;
 			}
 			"--otel-enabled" => {
 				let value = args.next().ok_or_else(|| anyhow!("--otel-enabled requires a value"))?;
@@ -283,6 +294,11 @@ pub fn load_config() -> Result<Config> {
 			review_on_apply = parse_bool(&env_value, "MCP_REVIEW_ON_APPLY")?;
 		}
 	}
+	if let Ok(env_value) = std::env::var("MCP_EDIT_IGNORE_WHITESPACE") {
+		if !env_value.trim().is_empty() {
+			edit_ignore_whitespace = parse_bool(&env_value, "MCP_EDIT_IGNORE_WHITESPACE")?;
+		}
+	}
 	if let Ok(env_enabled) = std::env::var("MCP_OTEL_ENABLED") {
 		if !env_enabled.trim().is_empty() {
 			otel_enabled = parse_bool(&env_enabled, "MCP_OTEL_ENABLED")?;
@@ -339,12 +355,14 @@ pub fn load_config() -> Result<Config> {
 		default_root_canon,
 		allow_escape,
 		find_limit,
+		include_hidden,
 		search_max_bytes,
 		search_summary_top,
 		read_max_bytes,
 		read_max_line_bytes,
 		enable_binary_read_tools,
 		review_on_apply,
+		edit_ignore_whitespace,
 		otel_enabled,
 		otel_endpoint,
 		otel_service_name,
@@ -718,6 +736,44 @@ fn tool_error(_name: &str, err: &anyhow::Error) -> Value {
 	})
 }
 
+fn whitespace_tolerant_matches(content: &str, find: &str) -> Result<Vec<(usize, usize)>> {
+	let trimmed = find.trim_matches(|c| c == ' ' || c == '\t');
+	if trimmed.is_empty() {
+		return Ok(Vec::new());
+	}
+	let regex = build_whitespace_tolerant_regex(find)?;
+	Ok(
+		regex.find_iter(content)
+			.map(|matched| (matched.start(), matched.end()))
+			.collect()
+	)
+}
+
+fn build_whitespace_tolerant_regex(find: &str) -> Result<Regex> {
+	let mut pattern = String::from(r"[ \t]*");
+	let mut in_ws = false;
+	for ch in find.chars() {
+		match ch {
+			' ' | '\t' => {
+				if !in_ws {
+					pattern.push_str(r"[ \t]*");
+					in_ws = true;
+				}
+			}
+			'\n' => {
+				pattern.push_str(r"\n");
+				in_ws = false;
+			}
+			_ => {
+				pattern.push_str(&regex::escape(&ch.to_string()));
+				in_ws = false;
+			}
+		}
+	}
+	pattern.push_str(r"[ \t]*");
+	Regex::new(&pattern).map_err(|err| anyhow!("invalid whitespace-tolerant pattern: {}", err))
+}
+
 async fn edit_file_tool(
 	config: &CallConfig,
 	args: &Value,
@@ -773,6 +829,19 @@ async fn edit_file_tool(
 	let mut updated = existing.clone();
 	let mut total_matches = 0usize;
 	for (index, (find, replace)) in edits.iter().enumerate() {
+		if config.edit_ignore_whitespace {
+			let matches = whitespace_tolerant_matches(&updated, find)?;
+			if matches.is_empty() {
+				return Err(anyhow!("find text not found at index {}, no changes applied", index));
+			}
+			if matches.len() > 1 {
+				return Err(anyhow!("find text not unique at index {}, no changes applied", index));
+			}
+			let (start, end) = matches[0];
+			updated = format!("{}{}{}", &updated[..start], replace, &updated[end..]);
+			total_matches += 1;
+			continue;
+		}
 		let match_count = updated.match_indices(find).count();
 		if match_count == 0 {
 			return Err(anyhow!("find text not found at index {}, no changes applied", index));
@@ -787,6 +856,7 @@ async fn edit_file_tool(
 		"path": rel_path,
 		"match_count": total_matches,
 		"original": existing,
+		"new": updated,
 		"diff": make_diff(&existing, &updated, &rel_path)
 	});
 	let should_review = preview || config.review_on_apply;
@@ -1041,17 +1111,23 @@ fn config_schema() -> Value {
 				"description": "Allow paths outside configured roots.",
 				"scope": "configuration"
 			},
-			"find_limit": {
-				"type": "integer",
-				"minimum": 0,
-				"description": "Default limit for find_files.",
+		"find_limit": {
+			"type": "integer",
+			"minimum": 0,
+			"description": "Default limit for find_files.",
+			"audience": "human"
+		},
+			"include_hidden": {
+				"type": "boolean",
+				"description": "Include hidden files in find_files/search_files.",
+				"scope": "any",
 				"audience": "human"
 			},
-			"search_max_bytes": {
-				"type": "integer",
-				"minimum": 0,
-				"description": "Max output bytes for search_files.",
-				"audience": "human"
+		"search_max_bytes": {
+			"type": "integer",
+			"minimum": 0,
+			"description": "Max output bytes for search_files.",
+			"audience": "human"
 			},
 			"search_summary_top": {
 				"type": "integer",
@@ -1081,6 +1157,11 @@ fn config_schema() -> Value {
 				"type": "boolean",
 				"description": "Generate review artifacts for non-preview edit/write calls.",
 				"scope": "any"
+			},
+			"edit_ignore_whitespace": {
+				"type": "boolean",
+				"description": "Allow edit_file to ignore spaces and tabs when matching.",
+				"scope": "configuration"
 			},
 			"otel_enabled": {
 				"type": "boolean",
@@ -1126,12 +1207,17 @@ fn apply_config_override(base: Config, value: &Value, cwd: &PathBuf) -> Result<C
 					next.allow_escape = value.as_bool().ok_or_else(|| anyhow!("allow_escape must be a boolean"))?;
 				}
 			}
-			"find_limit" => {
-				next.find_limit = parse_optional_usize_value(value, "find_limit")?;
+		"find_limit" => {
+			next.find_limit = parse_optional_usize_value(value, "find_limit")?;
+		}
+		"include_hidden" => {
+			if !value.is_null() {
+				next.include_hidden = value.as_bool().ok_or_else(|| anyhow!("include_hidden must be a boolean"))?;
 			}
-			"search_max_bytes" => {
-				next.search_max_bytes = parse_optional_usize_value(value, "search_max_bytes")?;
-			}
+		}
+		"search_max_bytes" => {
+			next.search_max_bytes = parse_optional_usize_value(value, "search_max_bytes")?;
+		}
 			"search_summary_top" => {
 				next.search_summary_top = parse_optional_usize_value(value, "search_summary_top")?;
 			}
@@ -1149,6 +1235,11 @@ fn apply_config_override(base: Config, value: &Value, cwd: &PathBuf) -> Result<C
 			"review_on_apply" => {
 				if !value.is_null() {
 					next.review_on_apply = value.as_bool().ok_or_else(|| anyhow!("review_on_apply must be a boolean"))?;
+				}
+			}
+			"edit_ignore_whitespace" => {
+				if !value.is_null() {
+					next.edit_ignore_whitespace = value.as_bool().ok_or_else(|| anyhow!("edit_ignore_whitespace must be a boolean"))?;
 				}
 			}
 			"otel_enabled" => {
@@ -1335,6 +1426,7 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 	if let Some(policy_value) = policy {
 		let overrides = apply_policy_to_roots(&mut roots, policy_value, config)?;
 		let review_on_apply = overrides.review_on_apply.unwrap_or(config.review_on_apply);
+		let include_hidden = overrides.include_hidden.unwrap_or(config.include_hidden);
 		return Ok(
 			CallConfig {
 				roots: roots.into_iter()
@@ -1345,11 +1437,13 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 				policy_active: true,
 				denied_roots: Vec::new(),
 				find_limit: config.find_limit,
+				include_hidden,
 				search_max_bytes: config.search_max_bytes,
 				search_summary_top: config.search_summary_top,
 				read_max_bytes: config.read_max_bytes,
 				read_max_line_bytes: config.read_max_line_bytes,
-				review_on_apply
+				review_on_apply,
+				edit_ignore_whitespace: config.edit_ignore_whitespace
 			}
 		);
 	}
@@ -1384,11 +1478,13 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 			policy_active: false,
 			denied_roots,
 			find_limit: config.find_limit,
+			include_hidden: config.include_hidden,
 			search_max_bytes: config.search_max_bytes,
 			search_summary_top: config.search_summary_top,
 			read_max_bytes: config.read_max_bytes,
 			read_max_line_bytes: config.read_max_line_bytes,
-			review_on_apply: config.review_on_apply
+			review_on_apply: config.review_on_apply,
+			edit_ignore_whitespace: config.edit_ignore_whitespace
 		}
 	)
 }
@@ -1416,6 +1512,7 @@ fn build_call_root(root: &RootConfig) -> Result<CallRoot> {
 #[derive(Default)]
 struct PolicyOverrides {
 	review_on_apply: Option<bool>,
+	include_hidden: Option<bool>,
 }
 
 fn apply_policy_to_roots(roots: &mut [CallRoot], policy: &Value, config: &Config) -> Result<PolicyOverrides> {
@@ -1427,11 +1524,14 @@ fn apply_policy_to_roots(roots: &mut [CallRoot], policy: &Value, config: &Config
 			"roots" => {
 				policy_roots = parse_root_inputs(value, true)?;
 			}
-			"review_on_apply" => {
-				overrides.review_on_apply = Some(value.as_bool().ok_or_else(|| ProtocolError::new(-32602, "review_on_apply must be a boolean"))?);
-			}
-			_ => return Err(ProtocolError::new(-32602, format!("unknown policy key: {}", key)).into()),
+		"review_on_apply" => {
+			overrides.review_on_apply = Some(value.as_bool().ok_or_else(|| ProtocolError::new(-32602, "review_on_apply must be a boolean"))?);
 		}
+		"include_hidden" => {
+			overrides.include_hidden = Some(value.as_bool().ok_or_else(|| ProtocolError::new(-32602, "include_hidden must be a boolean"))?);
+		}
+		_ => return Err(ProtocolError::new(-32602, format!("unknown policy key: {}", key)).into()),
+	}
 	}
 	let cwd = std::env::current_dir().unwrap_or_else(|_| config.default_root.clone());
 	for policy_root in policy_roots {
@@ -2105,7 +2205,8 @@ fn tool_definitions(config: &Config) -> Vec<Value> {
 					"max_depth": { "type": "integer", "minimum": 0, "description": "Maximum directory depth to traverse from the request root." },
 					"follow": { "type": "boolean", "description": "Follow symlinks during traversal." },
 					"glob": { "type": "boolean", "description": "If true, interpret pattern as a glob instead of a regex (fd-style)." },
-					"full_path": { "type": "boolean", "description": "If true, match against the relative path from the root instead of just the file name (fd --full-path)." },
+					"full_path": { "type": "boolean", "description": "If true, match against the relative path from the root instead of just the file name (fd --full-path). Example: with full_path=true, '*.yml' will NOT match '.github/workflows/foo.yml'; use '**/*.yml' instead." },
+					"include_hidden": { "type": "boolean", "description": "Include hidden files and directories (overrides config/policy for this call)." },
 					"case_sensitive": { "type": ["string", "boolean"], "description": "Case sensitivity: auto|true|false. auto uses smart-case." },
 					"exclude": { "type": "array", "items": { "type": "string" }, "description": "Glob patterns to exclude from results." },
 					"limit": { "type": "integer", "minimum": 1, "description": "Maximum number of results to return (>0). Overrides server default (200) if set." },
@@ -2142,6 +2243,7 @@ fn tool_definitions(config: &Config) -> Vec<Value> {
                     "pattern": { "type": "string", "description": "Regex pattern to search for (ripgrep syntax)." },
                     "root": { "type": "string", "description": "Root directory. Relative paths use the default root; absolute paths override." },
                     "glob": { "type": "array", "items": { "type": "string" }, "description": "File globs to include or exclude (ripgrep --glob)." },
+                    "include_hidden": { "type": "boolean", "description": "Include hidden files and directories (overrides config/policy for this call)." },
                     "case_sensitive": { "type": ["string", "boolean"], "description": "Case sensitivity: auto|true|false. auto uses smart-case." },
                     "before_context": { "type": "integer", "minimum": 0, "description": "Lines of context before each match." },
                     "after_context": { "type": "integer", "minimum": 0, "description": "Lines of context after each match." },
@@ -2503,6 +2605,9 @@ async fn execute_tool(
 						})
 					.unwrap_or_default();
 				let case_sensitive = parse_case_sensitivity(args.get("case_sensitive"))?;
+				let include_hidden = args.get("include_hidden")
+					.and_then(Value::as_bool)
+					.unwrap_or(call_config.include_hidden);
 				let before_context = args.get("before_context")
 					.and_then(Value::as_u64)
 					.map(|value| value as usize);
@@ -2519,7 +2624,8 @@ async fn execute_tool(
 					after_context,
 					context,
 					max_bytes: call_config.search_max_bytes,
-					summary_top: call_config.search_summary_top
+					summary_top: call_config.search_summary_top,
+					include_hidden
 				};
 				let result = fs::rg_search(
 					&root_path,
@@ -2581,6 +2687,9 @@ async fn execute_tool(
 				let full_path = args.get("full_path")
 					.and_then(Value::as_bool)
 					.unwrap_or(false);
+				let include_hidden = args.get("include_hidden")
+					.and_then(Value::as_bool)
+					.unwrap_or(call_config.include_hidden);
 				let case_sensitive = parse_case_sensitivity(args.get("case_sensitive"))?;
 				let exclude = args.get("exclude")
 					.and_then(Value::as_array)
@@ -2609,6 +2718,7 @@ async fn execute_tool(
 					case_sensitive,
 					exclude,
 					full_path,
+					include_hidden,
 					limit,
 					offset
 				};
@@ -3239,6 +3349,7 @@ async fn execute_tool(
 					"bytes_total": after_bytes,
 					"mode": mode,
 					"original": before,
+					"new": after,
 					"diff": data.get("diff").cloned().unwrap_or(Value::Null)
 				});
 				let should_review = preview || call_config.review_on_apply;
