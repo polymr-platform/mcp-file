@@ -736,41 +736,58 @@ fn tool_error(_name: &str, err: &anyhow::Error) -> Value {
 	})
 }
 
-fn whitespace_tolerant_matches(content: &str, find: &str) -> Result<Vec<(usize, usize)>> {
+struct WhitespaceMatch {
+	start: usize,
+	end: usize,
+	leading: String,
+	trailing: String,
+}
+
+fn whitespace_tolerant_matches(content: &str, find: &str) -> Result<Vec<WhitespaceMatch>> {
 	let trimmed = find.trim_matches(|c| c == ' ' || c == '\t');
 	if trimmed.is_empty() {
 		return Ok(Vec::new());
 	}
 	let regex = build_whitespace_tolerant_regex(find)?;
-	Ok(
-		regex.find_iter(content)
-			.map(|matched| (matched.start(), matched.end()))
-			.collect()
-	)
+	let mut matches = Vec::new();
+	for caps in regex.captures_iter(content) {
+		let whole = caps.get(0).ok_or_else(|| anyhow!("whitespace match missing whole capture"))?;
+		let leading = caps.get(1).map(|value| value.as_str()).unwrap_or("");
+		let trailing = caps.get(3).map(|value| value.as_str()).unwrap_or("");
+		matches.push(
+			WhitespaceMatch {
+				start: whole.start(),
+				end: whole.end(),
+				leading: leading.to_string(),
+				trailing: trailing.to_string(),
+			}
+		);
+	}
+	Ok(matches)
 }
 
 fn build_whitespace_tolerant_regex(find: &str) -> Result<Regex> {
-	let mut pattern = String::from(r"[ \t]*");
+	let mut inner = String::new();
 	let mut in_ws = false;
 	for ch in find.chars() {
 		match ch {
 			' ' | '\t' => {
 				if !in_ws {
-					pattern.push_str(r"[ \t]*");
+					inner.push_str(r"[ \t]*");
 					in_ws = true;
 				}
 			}
 			'\n' => {
-				pattern.push_str(r"\n");
+				inner.push_str(r"\n");
 				in_ws = false;
 			}
 			_ => {
-				pattern.push_str(&regex::escape(&ch.to_string()));
+				inner.push_str(&regex::escape(&ch.to_string()));
 				in_ws = false;
 			}
 		}
 	}
-	pattern.push_str(r"[ \t]*");
+	let pattern = format!(r"([ \t]*)({})([ \t]*)", inner);
 	Regex::new(&pattern).map_err(|err| anyhow!("invalid whitespace-tolerant pattern: {}", err))
 }
 
@@ -837,8 +854,9 @@ async fn edit_file_tool(
 			if matches.len() > 1 {
 				return Err(anyhow!("find text not unique at index {}, no changes applied", index));
 			}
-			let (start, end) = matches[0];
-			updated = format!("{}{}{}", &updated[..start], replace, &updated[end..]);
+			let matched = &matches[0];
+			let replacement = format!("{}{}{}", matched.leading, replace, matched.trailing);
+			updated = format!("{}{}{}", &updated[..matched.start], replacement, &updated[matched.end..]);
 			total_matches += 1;
 			continue;
 		}

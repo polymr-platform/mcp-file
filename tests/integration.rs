@@ -580,7 +580,7 @@ fn edit_file_whitespace_tolerant_match_enabled() {
 		})
 	);
 	let current = std::fs::read_to_string(&file).expect("read file");
-	assert_eq!(current, "one\nTWO\nthree");
+	assert_eq!(current, "one\n\t  TWO\nthree");
 }
 
 #[test]
