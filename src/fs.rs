@@ -56,6 +56,101 @@ pub async fn read_file(
 	Ok(Value::Object(obj))
 }
 
+pub const IMAGE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const IMAGE_BATCH_MAX_BYTES: usize = 12 * 1024 * 1024;
+pub const AUDIO_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const AUDIO_BATCH_MAX_BYTES: usize = 24 * 1024 * 1024;
+pub const VIDEO_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub const VIDEO_BATCH_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const PDF_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const PDF_BATCH_MAX_BYTES: usize = 24 * 1024 * 1024;
+
+pub async fn read_image_or_text(
+	path: &Path,
+	start_line: usize,
+	limit: usize,
+	max_total_bytes: usize,
+	max_line_bytes: usize,
+	line_selection: bool,
+	image_max_bytes: usize,
+	image_budget: usize,
+	media_limits: [(usize, usize); 3]) -> Result<Value> {
+	let mut file = fs::File::open(path).await?;
+	let mut header = [0u8; 64];
+	let header_len = file.read(&mut header).await?;
+	let header = &header[..header_len];
+	let mime = if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+		Some("image/png")
+	}
+	else if header.starts_with(&[0xff, 0xd8, 0xff]) {
+		Some("image/jpeg")
+	}
+	else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+		Some("image/gif")
+	}
+	else if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+		Some("image/webp")
+	}
+	else {
+		None
+	};
+	let (kind, mime) = if let Some(mime) = mime { ("image", mime) }
+	else if header.starts_with(b"ID3") { ("audio", "audio/mpeg") }
+	else if header.starts_with(b"OggS\x00") && (header.windows(8).any(|part| part == b"OpusHead") || header.windows(7).any(|part| part == b"\x01vorbis")) { ("audio", "audio/ogg") }
+	else if header.starts_with(b"fLaC") { ("audio", "audio/flac") }
+	else if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WAVE" { ("audio", "audio/wav") }
+	else if header.len() >= 8 && header.starts_with(b"%PDF-1.") && header[7].is_ascii_digit() { ("pdf", "application/pdf") }
+	else if header.len() >= 16 && u32::from_be_bytes(header[..4].try_into().unwrap_or([0; 4])) >= 16 && &header[4..8] == b"ftyp" && matches!(&header[8..12], b"isom" | b"iso2" | b"mp41" | b"mp42" | b"avc1") { ("video", "video/mp4") }
+	else {
+		let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+		if matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "avif") {
+			return Err(anyhow!("unsupported or corrupt image format"));
+		}
+		if matches!(extension.as_str(), "mp3" | "ogg" | "flac" | "wav" | "mp4" | "webm" | "pdf") {
+			return Err(anyhow!("unsupported or corrupt media format"));
+		}
+		return read_file(path, start_line, limit, max_total_bytes, max_line_bytes).await
+			.map_err(|err| if err.to_string().contains("UTF-8") { anyhow!("unsupported binary format") } else { err });
+	};
+	if line_selection {
+		return Err(anyhow!("line selection is not supported for {}", kind));
+	}
+	let (max_bytes, budget) = match kind {
+		"audio" => media_limits[0],
+		"video" => media_limits[1],
+		"pdf" => media_limits[2],
+		_ => (image_max_bytes, image_budget),
+	};
+	let size = file.metadata().await?.len();
+	if size > max_bytes as u64 {
+		return Err(anyhow!("{} exceeds read limit ({} bytes per-{} configured)", kind, max_bytes, if kind == "image" { "image" } else { "file" }));
+	}
+	if size > budget as u64 {
+		return Err(anyhow!("{} exceeds read limit ({} bytes batch remaining)", kind, budget));
+	}
+	file.seek(SeekFrom::Start(0)).await?;
+	let mut bytes = Vec::with_capacity(size as usize);
+	file.take((max_bytes.min(budget) as u64).saturating_add(1)).read_to_end(&mut bytes).await?;
+	if bytes.len() > max_bytes || bytes.len() > budget {
+		return Err(anyhow!("{} exceeds read limit ({} bytes per-file configured; {} bytes batch remaining)", kind, max_bytes, budget));
+	}
+	let valid = if kind != "image" { true } else { match mime {
+		"image/png" => bytes.len() >= 45
+			&& &bytes[12..16] == b"IHDR" && &bytes[bytes.len() - 8..bytes.len() - 4] == b"IEND"
+			&& u32::from_be_bytes(bytes[16..20].try_into().unwrap_or([0; 4])) > 0
+			&& u32::from_be_bytes(bytes[20..24].try_into().unwrap_or([0; 4])) > 0,
+		"image/jpeg" => bytes.len() >= 4 && bytes.ends_with(&[0xff, 0xd9]),
+		"image/gif" => bytes.len() >= 14 && bytes.ends_with(&[0x3b])
+			&& u16::from_le_bytes([bytes[6], bytes[7]]) > 0 && u16::from_le_bytes([bytes[8], bytes[9]]) > 0,
+		_ => bytes.len() >= 20 && u32::from_le_bytes(bytes[4..8].try_into().unwrap_or([0; 4])) as u64 + 8 == size
+			&& matches!(&bytes[12..16], b"VP8 " | b"VP8L" | b"VP8X"),
+	}};
+	if !valid {
+		return Err(anyhow!("invalid or corrupt {} image", mime));
+	}
+	Ok(json!({ "type": kind, "mimeType": mime, "content": STANDARD.encode(&bytes), "bytes_read": size }))
+}
+
 pub async fn read_file_bytes(
 	path: &Path,
 	offset: u64,

@@ -108,6 +108,14 @@ struct CallConfig {
 	search_summary_top: Option<usize>,
 	read_max_bytes: Option<usize>,
 	read_max_line_bytes: Option<usize>,
+	image_max_bytes: usize,
+	image_batch_max_bytes: usize,
+	pdf_max_bytes: usize,
+	pdf_batch_max_bytes: usize,
+	video_max_bytes: usize,
+	video_batch_max_bytes: usize,
+	audio_max_bytes: usize,
+	audio_batch_max_bytes: usize,
 	review_on_apply: bool,
 	edit_ignore_whitespace: bool,
 }
@@ -124,6 +132,14 @@ pub struct Config {
 	pub search_summary_top: Option<usize>,
 	pub read_max_bytes: Option<usize>,
 	pub read_max_line_bytes: Option<usize>,
+	pub image_max_bytes: usize,
+	pub image_batch_max_bytes: usize,
+	pub pdf_max_bytes: usize,
+	pub pdf_batch_max_bytes: usize,
+	pub video_max_bytes: usize,
+	pub video_batch_max_bytes: usize,
+	pub audio_max_bytes: usize,
+	pub audio_batch_max_bytes: usize,
 	pub enable_binary_read_tools: bool,
 	pub review_on_apply: bool,
 	pub edit_ignore_whitespace: bool,
@@ -152,6 +168,14 @@ pub fn load_config() -> Result<Config> {
 	let mut search_summary_top: Option<usize> = Some(20);
 	let mut read_max_bytes: Option<usize> = Some(50 * 1024);
 	let mut read_max_line_bytes: Option<usize> = Some(25 * 1024);
+	let mut image_max_bytes = fs::IMAGE_MAX_BYTES;
+	let mut image_batch_max_bytes = fs::IMAGE_BATCH_MAX_BYTES;
+	let mut pdf_max_bytes = fs::PDF_MAX_BYTES;
+	let mut pdf_batch_max_bytes = fs::PDF_BATCH_MAX_BYTES;
+	let mut video_max_bytes = fs::VIDEO_MAX_BYTES;
+	let mut video_batch_max_bytes = fs::VIDEO_BATCH_MAX_BYTES;
+	let mut audio_max_bytes = fs::AUDIO_MAX_BYTES;
+	let mut audio_batch_max_bytes = fs::AUDIO_BATCH_MAX_BYTES;
 	let mut enable_binary_read_tools = false;
 	let mut allowed_roots_raw: Vec<String> = Vec::new();
 	let mut review_on_apply = true;
@@ -197,6 +221,32 @@ pub fn load_config() -> Result<Config> {
 			"--read-max-line-bytes" => {
 				let value = args.next().ok_or_else(|| anyhow!("--read-max-line-bytes requires a value"))?;
 				read_max_line_bytes = parse_byte_limit(&value, "--read-max-line-bytes")?;
+			}
+			"--image-max-bytes" => {
+				let value = args.next().ok_or_else(|| anyhow!("--image-max-bytes requires a value"))?;
+				image_max_bytes = parse_positive_limit(&value, "--image-max-bytes")?;
+			}
+			"--audio-max-bytes" => {
+				audio_max_bytes = parse_positive_limit(&args.next().ok_or_else(|| anyhow!("--audio-max-bytes requires a value"))?, "--audio-max-bytes")?;
+			}
+			"--audio-batch-max-bytes" => {
+				audio_batch_max_bytes = parse_positive_limit(&args.next().ok_or_else(|| anyhow!("--audio-batch-max-bytes requires a value"))?, "--audio-batch-max-bytes")?;
+			}
+			"--video-max-bytes" => {
+				video_max_bytes = parse_positive_limit(&args.next().ok_or_else(|| anyhow!("--video-max-bytes requires a value"))?, "--video-max-bytes")?;
+			}
+			"--video-batch-max-bytes" => {
+				video_batch_max_bytes = parse_positive_limit(&args.next().ok_or_else(|| anyhow!("--video-batch-max-bytes requires a value"))?, "--video-batch-max-bytes")?;
+			}
+			"--pdf-max-bytes" => {
+				pdf_max_bytes = parse_positive_limit(&args.next().ok_or_else(|| anyhow!("--pdf-max-bytes requires a value"))?, "--pdf-max-bytes")?;
+			}
+			"--pdf-batch-max-bytes" => {
+				pdf_batch_max_bytes = parse_positive_limit(&args.next().ok_or_else(|| anyhow!("--pdf-batch-max-bytes requires a value"))?, "--pdf-batch-max-bytes")?;
+			}
+			"--image-batch-max-bytes" => {
+				let value = args.next().ok_or_else(|| anyhow!("--image-batch-max-bytes requires a value"))?;
+				image_batch_max_bytes = parse_positive_limit(&value, "--image-batch-max-bytes")?;
 			}
 			"--enable-binary-read-tools" => {
 				let value = args.next().ok_or_else(|| anyhow!("--enable-binary-read-tools requires a value"))?;
@@ -274,6 +324,34 @@ pub fn load_config() -> Result<Config> {
 	if let Ok(env_limit) = std::env::var("MCP_READ_MAX_LINE_BYTES") {
 		if !env_limit.trim().is_empty() {
 			read_max_line_bytes = parse_byte_limit(&env_limit, "MCP_READ_MAX_LINE_BYTES")?;
+		}
+	}
+	if let Ok(env_limit) = std::env::var("MCP_IMAGE_MAX_BYTES") {
+		if !env_limit.trim().is_empty() {
+			image_max_bytes = parse_positive_limit(&env_limit, "MCP_IMAGE_MAX_BYTES")?;
+		}
+	}
+	if let Ok(value) = std::env::var("MCP_AUDIO_MAX_BYTES") {
+		if !value.trim().is_empty() { audio_max_bytes = parse_positive_limit(&value, "MCP_AUDIO_MAX_BYTES")?; }
+	}
+	if let Ok(value) = std::env::var("MCP_AUDIO_BATCH_MAX_BYTES") {
+		if !value.trim().is_empty() { audio_batch_max_bytes = parse_positive_limit(&value, "MCP_AUDIO_BATCH_MAX_BYTES")?; }
+	}
+	if let Ok(value) = std::env::var("MCP_VIDEO_MAX_BYTES") {
+		if !value.trim().is_empty() { video_max_bytes = parse_positive_limit(&value, "MCP_VIDEO_MAX_BYTES")?; }
+	}
+	if let Ok(value) = std::env::var("MCP_VIDEO_BATCH_MAX_BYTES") {
+		if !value.trim().is_empty() { video_batch_max_bytes = parse_positive_limit(&value, "MCP_VIDEO_BATCH_MAX_BYTES")?; }
+	}
+	if let Ok(value) = std::env::var("MCP_PDF_MAX_BYTES") {
+		if !value.trim().is_empty() { pdf_max_bytes = parse_positive_limit(&value, "MCP_PDF_MAX_BYTES")?; }
+	}
+	if let Ok(value) = std::env::var("MCP_PDF_BATCH_MAX_BYTES") {
+		if !value.trim().is_empty() { pdf_batch_max_bytes = parse_positive_limit(&value, "MCP_PDF_BATCH_MAX_BYTES")?; }
+	}
+	if let Ok(env_limit) = std::env::var("MCP_IMAGE_BATCH_MAX_BYTES") {
+		if !env_limit.trim().is_empty() {
+			image_batch_max_bytes = parse_positive_limit(&env_limit, "MCP_IMAGE_BATCH_MAX_BYTES")?;
 		}
 	}
 	if let Ok(env_value) = std::env::var("MCP_ENABLE_BINARY_READ_TOOLS") {
@@ -360,6 +438,14 @@ pub fn load_config() -> Result<Config> {
 		search_summary_top,
 		read_max_bytes,
 		read_max_line_bytes,
+		image_max_bytes,
+		image_batch_max_bytes,
+		pdf_max_bytes,
+		pdf_batch_max_bytes,
+		video_max_bytes,
+		video_batch_max_bytes,
+		audio_max_bytes,
+		audio_batch_max_bytes,
 		enable_binary_read_tools,
 		review_on_apply,
 		edit_ignore_whitespace,
@@ -655,6 +741,20 @@ fn resources_read(req: &Request) -> Result<Value> {
 	Err(ProtocolError::new(-32000, "resource not found").into())
 }
 
+fn media_file_uri(path: &std::path::Path) -> String {
+	use std::os::unix::ffi::OsStrExt;
+	let mut uri = String::from("file://");
+	for byte in path.as_os_str().as_bytes() {
+		if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
+			uri.push(*byte as char);
+		}
+		else {
+			uri.push_str(&format!("%{:02X}", byte));
+		}
+	}
+	uri
+}
+
 fn tool_success(
 	name: &str,
 	structured: Value,
@@ -684,10 +784,32 @@ fn tool_success(
 	else {
 		serde_json::to_string_pretty(&structured_content).unwrap_or_else(|_| structured_content.to_string())
 	};
-	let content = vec![json!({
-		"type": "text",
-		"text": serialized
-	})];
+	let content = if name == "read_file" || name == "read_multiple_files" {
+		let entries: Vec<&Value> = if name == "read_file" { vec![&structured_content] }
+		else { structured_content.get("files").and_then(Value::as_array).map(|files| files.iter().collect()).unwrap_or_default() };
+		if entries.iter().any(|entry| matches!(entry.get("type").and_then(Value::as_str), Some("image" | "audio" | "video" | "pdf"))) {
+			let mut blocks = Vec::new();
+			for entry in entries {
+				if entry.get("type").and_then(Value::as_str) == Some("image") {
+					blocks.push(json!({ "type": "text", "text": format!("Image: {} ({}; {} bytes)", entry.get("path").and_then(Value::as_str).unwrap_or("file"), entry.get("mimeType").and_then(Value::as_str).unwrap_or("image"), entry.get("bytes_read").and_then(Value::as_u64).unwrap_or(0)) }));
+					blocks.push(json!({ "type": "image", "data": entry.get("content"), "mimeType": entry.get("mimeType") }));
+				}
+				else if let Some(kind @ ("audio" | "video" | "pdf")) = entry.get("type").and_then(Value::as_str) {
+					blocks.push(json!({ "type": "text", "text": format!("{}: {} ({}; {} bytes)", kind, entry.get("path").and_then(Value::as_str).unwrap_or("file"), entry.get("mimeType").and_then(Value::as_str).unwrap_or("binary"), entry.get("bytes_read").and_then(Value::as_u64).unwrap_or(0)) }));
+					if kind == "audio" {
+						blocks.push(json!({ "type": "audio", "data": entry.get("content"), "mimeType": entry.get("mimeType") }));
+					}
+					else {
+						blocks.push(json!({ "type": "resource", "resource": { "uri": entry.get("uri"), "mimeType": entry.get("mimeType"), "blob": entry.get("content") } }));
+					}
+				}
+				else { blocks.push(json!({ "type": "text", "text": serde_json::to_string_pretty(entry).unwrap_or_else(|_| entry.to_string()) })); }
+			}
+			blocks
+		}
+		else { vec![json!({ "type": "text", "text": serialized })] }
+	}
+	else { vec![json!({ "type": "text", "text": serialized })] };
 	let meta = {
 		let mut meta = serde_json::Map::new();
 		meta.insert("displayMessage".to_string(), Value::String(message));
@@ -1165,6 +1287,22 @@ fn config_schema() -> Value {
 				"description": "Max bytes per line.",
 				"audience": "human"
 			},
+			"image_max_bytes": {
+				"type": "integer", "minimum": 1, "default": 4194304,
+				"description": "Maximum bytes per image for read_file and read_multiple_files; zero and null are invalid.",
+				"scope": "configuration", "audience": "human"
+			},
+			"audio_max_bytes": { "type": "integer", "minimum": 1, "default": 8388608, "description": "Maximum raw bytes per audio; zero and null invalid.", "scope": "configuration", "audience": "human" },
+			"audio_batch_max_bytes": { "type": "integer", "minimum": 1, "default": 25165824, "description": "Maximum aggregate raw audio bytes per batch; zero and null invalid.", "scope": "configuration", "audience": "human" },
+			"video_max_bytes": { "type": "integer", "minimum": 1, "default": 16777216, "description": "Maximum raw bytes per video; zero and null invalid.", "scope": "configuration", "audience": "human" },
+			"video_batch_max_bytes": { "type": "integer", "minimum": 1, "default": 33554432, "description": "Maximum aggregate raw video bytes per batch; zero and null invalid.", "scope": "configuration", "audience": "human" },
+			"pdf_max_bytes": { "type": "integer", "minimum": 1, "default": 8388608, "description": "Maximum raw bytes per pdf; zero and null invalid.", "scope": "configuration", "audience": "human" },
+			"pdf_batch_max_bytes": { "type": "integer", "minimum": 1, "default": 25165824, "description": "Maximum aggregate raw pdf bytes per batch; zero and null invalid.", "scope": "configuration", "audience": "human" },
+			"image_batch_max_bytes": {
+				"type": "integer", "minimum": 1, "default": 12582912,
+				"description": "Maximum aggregate raw image bytes per read_multiple_files call; zero and null are invalid.",
+				"scope": "configuration", "audience": "human"
+			},
 			"enable_binary_read_tools": {
 				"type": "boolean",
 				"description": "Expose binary read tools (read_file_binary/read_multiple_files_binary) in tools/list.",
@@ -1245,6 +1383,18 @@ fn apply_config_override(base: Config, value: &Value, cwd: &PathBuf) -> Result<C
 			"read_max_line_bytes" => {
 				next.read_max_line_bytes = parse_optional_usize_value(value, "read_max_line_bytes")?;
 			}
+			"image_max_bytes" => {
+				next.image_max_bytes = parse_positive_limit_value(value, "image_max_bytes")?;
+			}
+			"audio_max_bytes" => { next.audio_max_bytes = parse_positive_limit_value(value, "audio_max_bytes")?; }
+			"audio_batch_max_bytes" => { next.audio_batch_max_bytes = parse_positive_limit_value(value, "audio_batch_max_bytes")?; }
+			"video_max_bytes" => { next.video_max_bytes = parse_positive_limit_value(value, "video_max_bytes")?; }
+			"video_batch_max_bytes" => { next.video_batch_max_bytes = parse_positive_limit_value(value, "video_batch_max_bytes")?; }
+			"pdf_max_bytes" => { next.pdf_max_bytes = parse_positive_limit_value(value, "pdf_max_bytes")?; }
+			"pdf_batch_max_bytes" => { next.pdf_batch_max_bytes = parse_positive_limit_value(value, "pdf_batch_max_bytes")?; }
+			"image_batch_max_bytes" => {
+				next.image_batch_max_bytes = parse_positive_limit_value(value, "image_batch_max_bytes")?;
+			}
 			"enable_binary_read_tools" => {
 				if !value.is_null() {
 					next.enable_binary_read_tools = value.as_bool().ok_or_else(|| anyhow!("enable_binary_read_tools must be a boolean"))?;
@@ -1290,6 +1440,12 @@ fn parse_optional_usize_value(value: &Value, label: &str) -> Result<Option<usize
 		return Ok(None);
 	}
 	Ok(Some(number as usize))
+}
+
+fn parse_positive_limit_value(value: &Value, label: &str) -> Result<usize> {
+	let number = value.as_u64().ok_or_else(|| anyhow!("{} must be a positive integer (bytes)", label))?;
+	usize::try_from(number).ok().filter(|limit| *limit > 0)
+		.ok_or_else(|| anyhow!("{} must be a positive integer (bytes) within platform limits", label))
 }
 
 fn parse_root_inputs(value: &Value, allow_blocked: bool) -> Result<Vec<RootInput>> {
@@ -1460,6 +1616,14 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 				search_summary_top: config.search_summary_top,
 				read_max_bytes: config.read_max_bytes,
 				read_max_line_bytes: config.read_max_line_bytes,
+				image_max_bytes: config.image_max_bytes,
+				image_batch_max_bytes: config.image_batch_max_bytes,
+				pdf_max_bytes: config.pdf_max_bytes,
+				pdf_batch_max_bytes: config.pdf_batch_max_bytes,
+				video_max_bytes: config.video_max_bytes,
+				video_batch_max_bytes: config.video_batch_max_bytes,
+				audio_max_bytes: config.audio_max_bytes,
+				audio_batch_max_bytes: config.audio_batch_max_bytes,
 				review_on_apply,
 				edit_ignore_whitespace: config.edit_ignore_whitespace
 			}
@@ -1501,6 +1665,14 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 			search_summary_top: config.search_summary_top,
 			read_max_bytes: config.read_max_bytes,
 			read_max_line_bytes: config.read_max_line_bytes,
+			image_max_bytes: config.image_max_bytes,
+			image_batch_max_bytes: config.image_batch_max_bytes,
+			pdf_max_bytes: config.pdf_max_bytes,
+			pdf_batch_max_bytes: config.pdf_batch_max_bytes,
+			video_max_bytes: config.video_max_bytes,
+			video_batch_max_bytes: config.video_batch_max_bytes,
+			audio_max_bytes: config.audio_max_bytes,
+			audio_batch_max_bytes: config.audio_batch_max_bytes,
 			review_on_apply: config.review_on_apply,
 			edit_ignore_whitespace: config.edit_ignore_whitespace
 		}
@@ -2300,7 +2472,7 @@ fn tool_definitions(config: &Config) -> Vec<Value> {
 	}),
 	json!({
 		"name": "read_file",
-		"description": "Read a text file (content is raw lines)",
+		"description": "Read text or signature-detected images, audio, MP4 and PDF as typed MCP content; SVG stays text. Binary byte limits are configurable.",
 		"annotations": {
 				"scopes": ["read:file"],
 				"group": "filesystem",
@@ -2310,8 +2482,8 @@ fn tool_definitions(config: &Config) -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Path to the file. Relative paths use the default root; absolute paths override when allowed." },
-                    "start_line": { "type": "integer", "minimum": 1, "description": "1-based line number to start reading from. Default: 1." },
-                    "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of lines to return (>0). Default: 200." }
+                    "start_line": { "type": "integer", "minimum": 1, "description": "1-based text line to start from. Default: 1. Not supported for binary media." },
+                    "limit": { "type": "integer", "minimum": 0, "description": "Maximum text lines (0 = unlimited). Default: 200. Not supported for binary media." }
                 },
                 "required": ["path"]
             },
@@ -2319,7 +2491,11 @@ fn tool_definitions(config: &Config) -> Vec<Value> {
 				"type": "object",
 				"properties": {
 					"path": { "type": "string", "description": "Path relative to the configured server root." },
-				"content": { "type": "string", "description": "Raw file content for the requested lines." },
+				"content": { "type": "string", "description": "Raw text lines or base64 image/audio/video/PDF bytes." },
+					"type": { "type": "string", "enum": ["text", "image", "audio", "video", "pdf"], "default": "text" },
+					"mimeType": { "type": "string", "default": "text/plain" },
+					"bytes_read": { "type": "integer", "minimum": 0 },
+					"uri": { "type": "string", "description": "Percent-escaped file URI for video/PDF resources." },
 					"count": { "type": "integer", "minimum": 0, "description": "Number of lines returned." },
 					"total": { "type": "integer", "minimum": 0, "description": "Total number of lines in the file." },
 					"start_line": { "type": "integer", "minimum": 1, "description": "1-based line number used for this response." },
@@ -2332,7 +2508,7 @@ fn tool_definitions(config: &Config) -> Vec<Value> {
 	}),
 	json!({
 		"name": "read_multiple_files",
-		"description": "Read multiple text files (raw content per file; per-file output is capped); use read_file for single-file reads",
+		"description": "Read text, images, audio, MP4 and PDF in order with independent per-file and batch byte limits; SVG stays text.",
 		"annotations": {
 				"scopes": ["read:file"],
 				"group": "filesystem",
@@ -2348,8 +2524,8 @@ fn tool_definitions(config: &Config) -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "path": { "type": "string", "description": "Path to the file. Relative paths use the default root; absolute paths override when allowed." },
-                                "start_line": { "type": "integer", "minimum": 1, "description": "1-based line number to start reading from. Default: 1." },
-                                "limit": { "type": "integer", "minimum": 1, "description": "Maximum number of lines to return (>0). Default: 200." }
+                                "start_line": { "type": "integer", "minimum": 1, "description": "1-based text line to start from. Default: 1. Not supported for binary media." },
+                                "limit": { "type": "integer", "minimum": 0, "description": "Maximum text lines (0 = unlimited). Default: 200. Not supported for binary media." }
                             },
                             "required": ["path"]
                         }
@@ -2366,7 +2542,11 @@ fn tool_definitions(config: &Config) -> Vec<Value> {
 							"type": "object",
 							"properties": {
 								"path": { "type": "string", "description": "Path relative to the configured server root." },
-						"content": { "type": "string", "description": "Raw file content for the requested lines." },
+						"content": { "type": "string", "description": "Raw text lines or base64 image/audio/video/PDF bytes." },
+					"type": { "type": "string", "enum": ["text", "image", "audio", "video", "pdf"], "default": "text" },
+					"mimeType": { "type": "string", "default": "text/plain" },
+					"bytes_read": { "type": "integer", "minimum": 0 },
+					"uri": { "type": "string", "description": "Percent-escaped file URI for video/PDF resources." },
 								"count": { "type": "integer", "minimum": 0 },
 								"total": { "type": "integer", "minimum": 0 },
 								"start_line": { "type": "integer", "minimum": 1, "description": "1-based line number used for this response." },
@@ -2540,6 +2720,7 @@ fn tool_definitions(config: &Config) -> Vec<Value> {
 									"path": { "type": "string", "description": "Path relative to the configured server root." },
 									"content_base64": { "type": "string", "description": "Base64-encoded bytes." },
 									"bytes_read": { "type": "integer", "minimum": 0 },
+					"uri": { "type": "string", "description": "Percent-escaped file URI for video/PDF resources." },
 									"total_bytes": { "type": "integer", "minimum": 0 },
 									"offset": { "type": "integer", "minimum": 0, "description": "0-based byte offset used for this response." },
 									"truncated": { "type": "boolean" },
@@ -2847,16 +3028,22 @@ async fn execute_tool(
 				};
 				let max_total = call_config.read_max_bytes.unwrap_or(usize::MAX);
 				let max_line = call_config.read_max_line_bytes.unwrap_or(usize::MAX);
-				let data = fs::read_file(
+				let data = fs::read_image_or_text(
 					&resolved.absolute,
 					start_line,
 					limit,
 					max_total,
-					max_line
-				).await.map_err(|err| format_io_error("read", &rel_path, err))?;
-				Ok(
-					json!({
+					max_line,
+					args.get("start_line").is_some() || args.get("limit").is_some(),
+					call_config.image_max_bytes,
+					call_config.image_max_bytes,
+					[ (call_config.audio_max_bytes, call_config.audio_max_bytes), (call_config.video_max_bytes, call_config.video_max_bytes), (call_config.pdf_max_bytes, call_config.pdf_max_bytes) ]
+									).await.map_err(|err| format_io_error("read", &rel_path, err))?;
+				let mut output = json!({
 						"path": rel_path,
+						"type": data.get("type").cloned().unwrap_or(json!("text")),
+						"mimeType": data.get("mimeType").cloned().unwrap_or(json!("text/plain")),
+						"bytes_read": data.get("bytes_read").cloned().unwrap_or(Value::Null),
 						"content": data.get("content").cloned().unwrap_or(Value::Null),
 						"count": data.get("count").cloned().unwrap_or(Value::Null),
 						"total": data.get("total").cloned().unwrap_or(Value::Null),
@@ -2864,8 +3051,13 @@ async fn execute_tool(
 						"truncated": data.get("truncated").cloned().unwrap_or(Value::Null),
 						"truncated_reason": data.get("truncated_reason").cloned().unwrap_or(Value::Null),
 						"code": data.get("code").cloned().unwrap_or(Value::Null)
-					})
-				)
+					});
+				if matches!(data.get("type").and_then(Value::as_str), Some("video" | "pdf")) { output["uri"] = json!(media_file_uri(&resolved.absolute)); }
+				if matches!(data.get("type").and_then(Value::as_str), Some("image" | "audio" | "video" | "pdf")) {
+					for key in ["count", "total", "start_line", "truncated", "truncated_reason", "code"] { output.as_object_mut().unwrap().remove(key); }
+				}
+				else { output.as_object_mut().unwrap().remove("bytes_read"); }
+				Ok(output)
 			}
 		).await,
 		"read_multiple_files_binary" => run_tool(
@@ -2997,7 +3189,10 @@ async fn execute_tool(
 				};
 				let mut files = Vec::new();
 				let mut requested_scopes = Vec::new();
+				let mut image_remaining = call_config.image_batch_max_bytes;
+				let mut media_remaining = [call_config.audio_batch_max_bytes, call_config.video_batch_max_bytes, call_config.pdf_batch_max_bytes];
 				for path_value in paths {
+					let line_selection = path_value.as_object().map(|obj| obj.contains_key("start_line") || obj.contains_key("limit")).unwrap_or(false);
 					let (path, start_line, limit) = if let Some(value) = path_value.as_str() {
 						(value, 1usize, 200usize)
 					}
@@ -3040,17 +3235,29 @@ async fn execute_tool(
 							.to_string_lossy()
 							.to_string(),
 					};
-					match fs::read_file(
+					match fs::read_image_or_text(
 						&resolved.absolute,
 						start_line,
 						limit,
 						per_file,
-						max_line
-					).await {
+						max_line,
+						line_selection,
+						call_config.image_max_bytes,
+						image_remaining,
+						[ (call_config.audio_max_bytes, media_remaining[0]), (call_config.video_max_bytes, media_remaining[1]), (call_config.pdf_max_bytes, media_remaining[2]) ]
+											).await {
 						Ok(data) => {
-							files.push(
-								json!({
+							if let Some(index) = ["audio", "video", "pdf"].iter().position(|kind| data.get("type").and_then(Value::as_str) == Some(*kind)) {
+								media_remaining[index] = media_remaining[index].saturating_sub(data.get("bytes_read").and_then(Value::as_u64).unwrap_or(0) as usize);
+							}
+							if data.get("type").and_then(Value::as_str) == Some("image") {
+								image_remaining = image_remaining.saturating_sub(data.get("bytes_read").and_then(Value::as_u64).unwrap_or(0) as usize);
+							}
+							let mut output = json!({
 									"path": rel_path,
+									"type": data.get("type").cloned().unwrap_or(json!("text")),
+									"mimeType": data.get("mimeType").cloned().unwrap_or(json!("text/plain")),
+									"bytes_read": data.get("bytes_read").cloned().unwrap_or(Value::Null),
 									"content": data.get("content").cloned().unwrap_or(Value::Null),
 									"count": data.get("count").cloned().unwrap_or(Value::Null),
 									"total": data.get("total").cloned().unwrap_or(Value::Null),
@@ -3058,8 +3265,13 @@ async fn execute_tool(
 									"truncated": data.get("truncated").cloned().unwrap_or(Value::Null),
 									"truncated_reason": data.get("truncated_reason").cloned().unwrap_or(Value::Null),
 									"code": data.get("code").cloned().unwrap_or(Value::Null)
-								})
-							);
+								});
+							if matches!(data.get("type").and_then(Value::as_str), Some("video" | "pdf")) { output["uri"] = json!(media_file_uri(&resolved.absolute)); }
+							if matches!(data.get("type").and_then(Value::as_str), Some("image" | "audio" | "video" | "pdf")) {
+								for key in ["count", "total", "start_line", "truncated", "truncated_reason", "code"] { output.as_object_mut().unwrap().remove(key); }
+							}
+							else { output.as_object_mut().unwrap().remove("bytes_read"); }
+							files.push(output);
 						}
 						Err(err) => {
 							let code = if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
@@ -3073,13 +3285,15 @@ async fn execute_tool(
 									"EXECUTION_ERROR"
 								}
 							}
-							else {
-								"EXECUTION_ERROR"
-							};
+							else if err.to_string().contains("line selection") { "INVALID_ARGUMENT" }
+							else if err.to_string().contains("exceeds read limit") { if err.to_string().starts_with("image") { "IMAGE_TOO_LARGE" } else { "MEDIA_TOO_LARGE" } }
+							else if err.to_string().contains("image") { "UNSUPPORTED_IMAGE" }
+							else { "UNSUPPORTED_MEDIA" };
 							files.push(json!({
 								"path": rel_path,
-								"code": code
-							}));
+								"code": code,
+							"message": err.to_string()
+						}));
 						}
 					}
 				}
@@ -3447,6 +3661,14 @@ fn parse_byte_limit(value: &str, label: &str) -> Result<Option<usize>> {
 		return Ok(None);
 	}
 	Ok(Some(parsed))
+}
+
+fn parse_positive_limit(value: &str, label: &str) -> Result<usize> {
+	let limit = parse_usize(value, label)?;
+	if limit == 0 {
+		return Err(anyhow!("{} must be a positive integer (bytes); zero is not unlimited", label));
+	}
+	Ok(limit)
 }
 
 fn parse_bool(value: &str, label: &str) -> Result<bool> {

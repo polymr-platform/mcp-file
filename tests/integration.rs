@@ -222,6 +222,70 @@ fn read_multiple_files_missing_file() {
 }
 
 #[test]
+fn image_and_text_mcp_shapes() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &[0,0,0,13], b"IHDR", &[0,0,0,1,0,0,0,1,8,2,0,0,0], &[0,0,0,0], &[0,0,0,0], b"IEND", &[0,0,0,0]].concat();
+	let gif = [b"GIF89a".as_slice(), &[1,0,1,0,0,0,0], &[0x3b]].concat();
+	std::fs::write(root.path().join("one.png"), &png).expect("png");
+	std::fs::write(root.path().join("two.gif"), &gif).expect("gif");
+	write_text(&root.path().join("icon.svg"), "<svg>ok</svg>");
+	let mut client = RpcClient::spawn(root.path());
+	let list = client.send("tools/list", json!({}));
+	let tools = list["result"]["tools"].as_array().expect("tools");
+	for name in ["read_file", "read_multiple_files"] {
+		let schema = &tools.iter().find(|tool| tool["name"] == name).expect("tool")["outputSchema"];
+		let props = if name == "read_file" { &schema["properties"] } else { &schema["properties"]["files"]["items"]["properties"] };
+		assert_eq!(props["type"]["default"], "text");
+		assert_eq!(props["mimeType"]["default"], "text/plain");
+		assert!(schema.get("oneOf").is_none());
+	}
+	let single = client.send("tools/call", json!({"name":"read_file","arguments":{"path":"one.png"}}));
+	let result = &single["result"];
+	assert_eq!(result["structuredContent"]["type"], "image");
+	assert_eq!(result["structuredContent"]["mimeType"], "image/png");
+	assert_eq!(result["structuredContent"]["content"], result["content"][1]["data"]);
+	assert_eq!(result["content"][1]["mimeType"], "image/png");
+	assert_eq!(STANDARD.decode(result["content"][1]["data"].as_str().unwrap()).unwrap(), png);
+	assert!(result["structuredContent"].get("count").is_none());
+	assert!(!result["content"][0]["text"].as_str().unwrap().contains(result["content"][1]["data"].as_str().unwrap()));
+	let batch = client.send("tools/call", json!({"name":"read_multiple_files","arguments":{"paths":[{"path":"one.png"},{"path":"icon.svg"},{"path":"two.gif"},{"path":"missing.txt"}]}}));
+	let files = batch["result"]["structuredContent"]["files"].as_array().unwrap();
+	assert_eq!(files.len(), 4);
+	assert_eq!(files[1]["type"], "text");
+	assert_eq!(files[1]["mimeType"], "text/plain");
+	assert_eq!(files[1]["content"], "<svg>ok</svg>");
+	assert_eq!(files[3]["code"], "FILE_NOT_FOUND");
+	let blocks = batch["result"]["content"].as_array().unwrap();
+	assert_eq!(blocks.iter().map(|block| block["type"].as_str().unwrap()).collect::<Vec<_>>(), ["text","image","text","text","image","text"]);
+	assert!(blocks[0]["text"].as_str().unwrap().contains("one.png"));
+	assert_eq!(blocks[1]["data"], files[0]["content"]);
+	assert_eq!(blocks[4]["data"], files[2]["content"]);
+	assert_eq!(STANDARD.decode(blocks[4]["data"].as_str().unwrap()).unwrap(), gif);
+	assert!(blocks[2]["text"].as_str().unwrap().contains("icon.svg"));
+}
+
+#[test]
+fn image_limits_and_errors() {
+	let root = tempfile::tempdir().expect("tempdir");
+	std::fs::write(root.path().join("large.png"), [b"\x89PNG\r\n\x1a\n".as_slice(), &vec![0u8; 4 * 1024 * 1024]].concat()).unwrap();
+	std::fs::write(root.path().join("bad.gif"), b"GIF89a1234").unwrap();
+	std::fs::write(root.path().join("unknown.bmp"), b"BM1234").unwrap();
+	let mut client = RpcClient::spawn(root.path());
+	for (path, expected) in [("large.png", "exceeds read limit"), ("bad.gif", "corrupt"), ("unknown.bmp", "unsupported")] {
+		let response = client.send("tools/call", json!({"name":"read_file","arguments":{"path":path}}));
+		assert_eq!(response["result"]["isError"], true);
+		assert!(response["result"]["structuredContent"]["message"].as_str().unwrap().contains(expected));
+	}
+	let response = client.send("tools/call", json!({"name":"read_file","arguments":{"path":"bad.gif","start_line":1}}));
+	assert!(response["result"]["structuredContent"]["message"].as_str().unwrap().contains("line selection"));
+	let response = client.send("tools/call", json!({"name":"read_multiple_files","arguments":{"paths":[{"path":"bad.gif"},{"path":"large.png"},{"path":"unknown.bmp"}]}}));
+	let files = response["result"]["structuredContent"]["files"].as_array().unwrap();
+	assert_eq!(files[0]["code"], "UNSUPPORTED_IMAGE");
+	assert_eq!(files[1]["code"], "IMAGE_TOO_LARGE");
+	assert_eq!(files[2]["code"], "UNSUPPORTED_IMAGE");
+}
+
+#[test]
 fn read_file_binary_basic() {
 	let root = tempfile::tempdir().expect("tempdir");
 	let file = root.path().join("data.bin");
@@ -885,4 +949,166 @@ fn delete_file_scope_grant_ping_pong() {
 		})
 	);
 	assert!(!external_dir.join("delete.txt").exists());
+}
+
+#[test]
+fn configurable_image_limits() {
+	let root = tempfile::tempdir().unwrap();
+	let gif = [b"GIF89a".as_slice(), &[1, 0, 1, 0, 0, 0, 0], &[0x3b]].concat();
+	assert_eq!(gif.len(), 14);
+	std::fs::write(root.path().join("one.gif"), &gif).unwrap();
+	std::fs::write(root.path().join("two.gif"), &gif).unwrap();
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_IMAGE_MAX_BYTES", "14"), ("MCP_IMAGE_BATCH_MAX_BYTES", "14")]);
+	let single = client.send("tools/call", json!({"name":"read_file","arguments":{"path":"one.gif"}}));
+	assert_eq!(single["result"]["structuredContent"]["type"], "image");
+	let batch = client.send("tools/call", json!({"name":"read_multiple_files","arguments":{"paths":[{"path":"one.gif"},{"path":"two.gif"}]}}));
+	let files = batch["result"]["structuredContent"]["files"].as_array().unwrap();
+	assert_eq!(files[0]["type"], "image");
+	assert_eq!(files[1]["code"], "IMAGE_TOO_LARGE");
+	assert!(files[1]["message"].as_str().unwrap().contains("0 bytes batch remaining"));
+	let config = root.path().join("config.json");
+	std::fs::write(&config, r#"{"image_max_bytes":13,"image_batch_max_bytes":28}"#).unwrap();
+	let mut configured = Command::new(env!("CARGO_BIN_EXE_mcp-fs"));
+	configured.arg("--root").arg(root.path()).arg("--config").arg(&config).arg("--image-max-bytes").arg("20");
+	let mut process = configured.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+	let mut input = process.stdin.take().unwrap();
+	writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"one.gif"}}})).unwrap();
+	drop(input);
+	let output = process.wait_with_output().unwrap();
+	let response: Value = serde_json::from_slice(output.stdout.split(|b| *b == b'\n').find(|line| line.starts_with(b"{" )).unwrap()).unwrap();
+	assert!(response["result"]["structuredContent"]["message"].as_str().unwrap().contains("13 bytes per-image configured"));
+}
+
+#[test]
+fn invalid_image_limit_settings() {
+	let root = tempfile::tempdir().unwrap();
+	let binary = env!("CARGO_BIN_EXE_mcp-fs");
+	for key in ["MCP_IMAGE_MAX_BYTES", "MCP_IMAGE_BATCH_MAX_BYTES"] {
+		for value in ["0", "-1", "invalid"] {
+			let output = Command::new(binary).arg("--root").arg(root.path()).env(key, value).output().unwrap();
+			assert!(!output.status.success(), "{key}={value}");
+		}
+	}
+	for key in ["image_max_bytes", "image_batch_max_bytes"] {
+		for value in [json!(0), Value::Null, json!(-1), json!("12")] {
+			let file = root.path().join("config.json");
+			std::fs::write(&file, json!({key: value}).to_string()).unwrap();
+			let output = Command::new(binary).arg("--root").arg(root.path()).arg("--config").arg(&file).output().unwrap();
+			assert!(!output.status.success(), "{key}");
+		}
+	}
+	for option in ["--image-max-bytes", "--image-batch-max-bytes"] {
+		let output = Command::new(binary).arg("--root").arg(root.path()).arg(option).arg("0").output().unwrap();
+		assert!(!output.status.success(), "{option}");
+	}
+}
+
+#[test]
+fn media_blocks_and_mixed_batch() {
+	let root = tempfile::tempdir().unwrap();
+	let samples: [(&str, &[u8], &str, &str); 6] = [
+		("tone #1.mp3", b"ID3\x04\0\0\0\0\0\0payload", "audio", "audio/mpeg"),
+		("tone.ogg", b"OggS\0payloadOpusHead", "audio", "audio/ogg"),
+		("tone.flac", b"fLaCpayload", "audio", "audio/flac"),
+		("tone.wav", b"RIFF\x0c\0\0\0WAVEpayload", "audio", "audio/wav"),
+		("film #1.mp4", b"\0\0\0\x18ftypisom\0\0\0\0payload", "video", "video/mp4"),
+		("report #1.pdf", b"%PDF-1.7\npayload", "pdf", "application/pdf")
+	];
+	for (name, bytes, _, _) in samples { std::fs::write(root.path().join(name), bytes).unwrap(); }
+	write_text(&root.path().join("note.txt"), "hello");
+	let mut client = RpcClient::spawn(root.path());
+	for (name, bytes, kind, mime) in samples {
+		let response = client.send("tools/call", json!({"name":"read_file","arguments":{"path":name}}));
+		let result = &response["result"];
+		let entry = &result["structuredContent"];
+		assert_eq!(entry["type"], kind);
+		assert_eq!(entry["mimeType"], mime);
+		assert_eq!(STANDARD.decode(entry["content"].as_str().unwrap()).unwrap(), bytes);
+		assert!(entry.get("count").is_none());
+		let blocks = result["content"].as_array().unwrap();
+		assert!(blocks[0]["text"].as_str().unwrap().contains(name));
+		assert!(!blocks[0]["text"].as_str().unwrap().contains(entry["content"].as_str().unwrap()));
+		if kind == "audio" {
+			assert_eq!(blocks[1]["type"], "audio");
+			assert_eq!(blocks[1]["data"], entry["content"]);
+			assert_eq!(blocks[1]["mimeType"], mime);
+		}
+		else {
+			assert_eq!(blocks[1]["type"], "resource");
+			assert_eq!(blocks[1]["resource"]["blob"], entry["content"]);
+			assert_eq!(blocks[1]["resource"]["mimeType"], mime);
+			assert_eq!(blocks[1]["resource"]["uri"], entry["uri"]);
+			assert!(entry["uri"].as_str().unwrap().ends_with(&name.replace(' ', "%20").replace('#', "%23")));
+		}
+	}
+	let paths: Vec<Value> = ["note.txt", "tone #1.mp3", "film #1.mp4", "report #1.pdf", "missing.txt"].iter().map(|name| json!({"path":name})).collect();
+	let response = client.send("tools/call", json!({"name":"read_multiple_files","arguments":{"paths":paths}}));
+	let result = &response["result"];
+	let files = result["structuredContent"]["files"].as_array().unwrap();
+	assert_eq!(files.iter().map(|entry| entry["path"].as_str().unwrap()).collect::<Vec<_>>(), ["note.txt", "tone #1.mp3", "film #1.mp4", "report #1.pdf", "missing.txt"]);
+	assert_eq!(files[4]["code"], "FILE_NOT_FOUND");
+	let blocks = result["content"].as_array().unwrap();
+	assert_eq!(blocks.iter().map(|block| block["type"].as_str().unwrap()).collect::<Vec<_>>(), ["text", "text", "audio", "text", "resource", "text", "resource", "text"]);
+	assert_eq!(blocks[2]["data"], files[1]["content"]);
+	assert_eq!(blocks[4]["resource"]["blob"], files[2]["content"]);
+	assert_eq!(blocks[6]["resource"]["blob"], files[3]["content"]);
+}
+
+#[test]
+fn media_limits_line_policy_and_unknown_binary() {
+	let root = tempfile::tempdir().unwrap();
+	std::fs::write(root.path().join("a.mp3"), b"ID3payload").unwrap();
+	std::fs::write(root.path().join("b.mp3"), b"ID3payload").unwrap();
+	std::fs::write(root.path().join("a.mp4"), b"\0\0\0\x18ftypisom\0\0\0\0payload").unwrap();
+	std::fs::write(root.path().join("a.pdf"), b"%PDF-1.7\npayload").unwrap();
+	std::fs::write(root.path().join("unknown.bin"), b"\0\xff\0\xff").unwrap();
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_AUDIO_MAX_BYTES", "10"), ("MCP_AUDIO_BATCH_MAX_BYTES", "10"), ("MCP_VIDEO_MAX_BYTES", "16"), ("MCP_PDF_MAX_BYTES", "8")]);
+	for path in ["a.mp3", "a.mp4", "a.pdf"] {
+		let response = client.send("tools/call", json!({"name":"read_file","arguments":{"path":path,"limit":1}}));
+		assert!(response["result"]["structuredContent"]["message"].as_str().unwrap().contains("line selection"));
+	}
+	for path in ["a.mp4", "a.pdf", "unknown.bin"] {
+		let response = client.send("tools/call", json!({"name":"read_file","arguments":{"path":path}}));
+		assert_eq!(response["result"]["isError"], true);
+	}
+	let response = client.send("tools/call", json!({"name":"read_multiple_files","arguments":{"paths":[{"path":"a.mp3"},{"path":"b.mp3"},{"path":"a.mp4"},{"path":"a.pdf"},{"path":"unknown.bin"}]}}));
+	let files = response["result"]["structuredContent"]["files"].as_array().unwrap();
+	assert_eq!(files[0]["type"], "audio");
+	assert_eq!(files[1]["code"], "MEDIA_TOO_LARGE");
+	assert_eq!(files[2]["code"], "MEDIA_TOO_LARGE");
+	assert_eq!(files[3]["code"], "MEDIA_TOO_LARGE");
+	assert_eq!(files[4]["code"], "UNSUPPORTED_MEDIA");
+}
+
+#[test]
+fn media_config_sources_and_schema() {
+	let root = tempfile::tempdir().unwrap();
+	let audio = b"ID3payload";
+	std::fs::write(root.path().join("tone.mp3"), audio).unwrap();
+	let config = root.path().join("config.json");
+	std::fs::write(&config, r#"{"audio_max_bytes":9,"audio_batch_max_bytes":9,"video_max_bytes":16,"video_batch_max_bytes":16,"pdf_max_bytes":8,"pdf_batch_max_bytes":8}"#).unwrap();
+	let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-fs"));
+	let mut process = command.arg("--root").arg(root.path()).arg("--config").arg(&config).arg("--audio-max-bytes").arg("30").env("MCP_AUDIO_MAX_BYTES", "20").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+	let mut input = process.stdin.take().unwrap();
+	writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"tone.mp3"}}})).unwrap();
+	drop(input);
+	let output = process.wait_with_output().unwrap();
+	let response: Value = serde_json::from_slice(output.stdout.split(|b| *b == b'\n').find(|line| line.starts_with(b"{")).unwrap()).unwrap();
+	assert!(response["result"]["structuredContent"]["message"].as_str().unwrap().contains("9 bytes per-file configured"));
+	let mut client = RpcClient::spawn(root.path());
+	let init = client.send("initialize", json!({"capabilities":{"experimental":{"configuration":{"audio_max_bytes":9,"audio_batch_max_bytes":9,"video_max_bytes":16,"video_batch_max_bytes":16,"pdf_max_bytes":8,"pdf_batch_max_bytes":8}}}}));
+	for kind in ["audio", "video", "pdf"] {
+		for key in [format!("{kind}_max_bytes"), format!("{kind}_batch_max_bytes")] {
+			assert_eq!(init["result"]["configSchema"]["properties"][&key]["minimum"], 1);
+		}
+	}
+	let response = client.send("tools/call", json!({"name":"read_file","arguments":{"path":"tone.mp3"}}));
+	assert!(response["result"]["structuredContent"]["message"].as_str().unwrap().contains("9 bytes per-file configured"));
+	for key in ["audio_max_bytes", "audio_batch_max_bytes", "video_max_bytes", "video_batch_max_bytes", "pdf_max_bytes", "pdf_batch_max_bytes"] {
+		for value in [json!(0), Value::Null] {
+			std::fs::write(&config, json!({key: value}).to_string()).unwrap();
+			let output = Command::new(env!("CARGO_BIN_EXE_mcp-fs")).arg("--root").arg(root.path()).arg("--config").arg(&config).output().unwrap();
+			assert!(!output.status.success(), "{key}");
+		}
+	}
 }
