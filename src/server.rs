@@ -861,8 +861,6 @@ fn tool_error(_name: &str, err: &anyhow::Error) -> Value {
 struct WhitespaceMatch {
 	start: usize,
 	end: usize,
-	leading: String,
-	trailing: String,
 }
 
 fn whitespace_tolerant_matches(content: &str, find: &str) -> Result<Vec<WhitespaceMatch>> {
@@ -872,16 +870,28 @@ fn whitespace_tolerant_matches(content: &str, find: &str) -> Result<Vec<Whitespa
 	}
 	let regex = build_whitespace_tolerant_regex(find)?;
 	let mut matches = Vec::new();
-	for caps in regex.captures_iter(content) {
-		let whole = caps.get(0).ok_or_else(|| anyhow!("whitespace match missing whole capture"))?;
-		let leading = caps.get(1).map(|value| value.as_str()).unwrap_or("");
-		let trailing = caps.get(3).map(|value| value.as_str()).unwrap_or("");
+	for matched in regex.find_iter(content) {
+		let start = matched.start();
+		let mut end = matched.end();
+		if end < content.len() {
+			if let Some(next) = content[end..].chars().next() {
+				if next != '\n' {
+					while end > start {
+						let byte = content.as_bytes()[end - 1];
+						if byte == b' ' || byte == b'\t' {
+							end -= 1;
+						}
+						else {
+							break;
+						}
+					}
+				}
+			}
+		}
 		matches.push(
 			WhitespaceMatch {
-				start: whole.start(),
-				end: whole.end(),
-				leading: leading.to_string(),
-				trailing: trailing.to_string(),
+				start,
+				end,
 			}
 		);
 	}
@@ -900,8 +910,8 @@ fn build_whitespace_tolerant_regex(find: &str) -> Result<Regex> {
 				}
 			}
 			'\n' => {
-				inner.push_str(r"\n");
-				in_ws = false;
+				inner.push_str(r"[ \t]*\r?\n[ \t]*");
+				in_ws = true;
 			}
 			_ => {
 				inner.push_str(&regex::escape(&ch.to_string()));
@@ -909,8 +919,85 @@ fn build_whitespace_tolerant_regex(find: &str) -> Result<Regex> {
 			}
 		}
 	}
-	let pattern = format!(r"([ \t]*)({})([ \t]*)", inner);
+	let pattern = format!(r"[ \t]*{}[ \t]*", inner);
 	Regex::new(&pattern).map_err(|err| anyhow!("invalid whitespace-tolerant pattern: {}", err))
+}
+
+fn build_whitespace_replacement(matched: &str, find: &str, replace: &str) -> String {
+	let line_ending = if matched.contains("\r\n") {
+		"\r\n"
+	}
+	else {
+		"\n"
+	};
+	let find_lines = split_edit_lines(find);
+	let replace_lines = split_edit_lines(replace);
+	let matched_lines = split_edit_lines(matched);
+	let multiline = find_lines.len() > 1;
+	let base_leading = matched_lines
+		.first()
+		.map(|line| leading_whitespace(line))
+		.unwrap_or("");
+	let find_leading_first = find_lines
+		.first()
+		.map(|line| leading_whitespace(line))
+		.unwrap_or("");
+	let find_first_has_leading = !find_leading_first.is_empty();
+	let mut output_lines = Vec::with_capacity(replace_lines.len());
+	for (index, replace_line) in replace_lines.iter().enumerate() {
+		let matched_line = matched_lines.get(index).copied().unwrap_or("");
+		let matched_leading = if matched_line.is_empty() {
+			base_leading
+		}
+		else {
+			leading_whitespace(matched_line)
+		};
+		let find_leading = find_lines
+			.get(index)
+			.map(|line| leading_whitespace(line))
+			.unwrap_or("");
+		let replace_leading = leading_whitespace(replace_line);
+		let replace_without_leading = &replace_line[replace_leading.len()..];
+		let leading = if replace_leading == find_leading {
+			matched_leading
+		}
+		else if !multiline {
+			if find_first_has_leading {
+				replace_leading
+			}
+			else {
+				matched_leading
+			}
+		}
+		else if index == 0 {
+			if find_first_has_leading {
+				replace_leading
+			}
+			else {
+				matched_leading
+			}
+		}
+		else {
+			replace_leading
+		};
+		output_lines.push(format!("{}{}", leading, replace_without_leading));
+	}
+	output_lines.join(line_ending)
+}
+
+fn split_edit_lines(text: &str) -> Vec<&str> {
+	text.split('\n')
+		.map(|line| line.strip_suffix('\r').unwrap_or(line))
+		.collect()
+}
+
+fn leading_whitespace(text: &str) -> &str {
+	let index = text
+		.char_indices()
+		.find(|(_, ch)| *ch != ' ' && *ch != '\t')
+		.map(|(idx, _)| idx)
+		.unwrap_or(text.len());
+	&text[..index]
 }
 
 async fn edit_file_tool(
@@ -977,7 +1064,8 @@ async fn edit_file_tool(
 				return Err(anyhow!("find text not unique at index {}, no changes applied", index));
 			}
 			let matched = &matches[0];
-			let replacement = format!("{}{}{}", matched.leading, replace, matched.trailing);
+			let matched_text = &updated[matched.start..matched.end];
+			let replacement = build_whitespace_replacement(matched_text, find, replace);
 			updated = format!("{}{}{}", &updated[..matched.start], replacement, &updated[matched.end..]);
 			total_matches += 1;
 			continue;

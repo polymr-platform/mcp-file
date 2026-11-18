@@ -644,7 +644,151 @@ fn edit_file_whitespace_tolerant_match_enabled() {
 		})
 	);
 	let current = std::fs::read_to_string(&file).expect("read file");
-	assert_eq!(current, "one\n\t  TWO\nthree");
+	assert_eq!(current, "one\nTWO\nthree");
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_single_line_preserves_indent_without_find_leading() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-single-no-leading.txt");
+	write_text(&file, "\t\tcomments = 1;\nother");
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let _ = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-single-no-leading.txt",
+				"edits": [
+					{ "find": "comments = 1;", "replace": "comments = 2;" }
+				]
+			}
+		})
+	);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(current, "\t\tcomments = 2;\nother");
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_single_line_replaces_indent_with_find_leading() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-single-leading.txt");
+	write_text(&file, "\t\tcomments = 1;\nother");
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let _ = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-single-leading.txt",
+				"edits": [
+					{ "find": "\tcomments = 1;", "replace": "  comments = 2;" }
+				]
+			}
+		})
+	);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(current, "  comments = 2;\nother");
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_multiline_rules() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-multiline.txt");
+	write_text(&file, "\t\tcomments = 1;\n\t\tcomments += 1;\nend");
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let _ = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-multiline.txt",
+				"edits": [
+					{
+						"find": "comments = 1;\n\tcomments += 1;",
+						"replace": "comments = 2;\n  comments += 2;"
+					}
+				]
+			}
+		})
+	);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(current, "\t\tcomments = 2;\n  comments += 2;\nend");
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_single_line_find_multiline_replace_preserves_indent() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-single-multiline.txt");
+	write_text(&file, "\t\tcomments = 1;\nend");
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let _ = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-single-multiline.txt",
+				"edits": [
+					{
+						"find": "comments = 1;",
+						"replace": "comments = 2;\ncomments += 2;"
+					}
+				]
+			}
+		})
+	);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(current, "\t\tcomments = 2;\n\t\tcomments += 2;\nend");
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_does_not_strip_inline_spaces() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-inline.txt");
+	write_text(&file, "\t\tsettings.primaryEnabled = config.primaryEnabled ?? false;\nend");
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let _ = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-inline.txt",
+				"edits": [
+					{
+						"find": "settings.primaryEnabled",
+						"replace": "settings.primaryEnabled"
+					}
+				]
+			}
+		})
+	);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(current, "\t\tsettings.primaryEnabled = config.primaryEnabled ?? false;\nend");
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_single_line_keeps_indent_when_replace_matches_find() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-single-keep-indent.txt");
+	write_text(&file, "\t\t\t\tvalue = total;\nend");
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let _ = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-single-keep-indent.txt",
+				"edits": [
+					{
+						"find": "\t\t\t\tvalue = total;",
+						"replace": "\t\t\t\tvalue = total + extra;"
+					}
+				]
+			}
+		})
+	);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(current, "\t\t\t\tvalue = total + extra;\nend");
 }
 
 #[test]
@@ -699,6 +843,242 @@ fn edit_file_whitespace_tolerant_match_not_unique() {
 		.and_then(Value::as_str)
 		.unwrap_or("");
 	assert!(message.contains("find text not unique"));
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_matches_java_query_indentation() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-java-query.txt");
+	write_text(
+		&file,
+		concat!(
+			"private TenantMembership requireMembership(Session session, UUID userId) {\n",
+			"\t\tif (userId == null) {\n",
+			"\t\t\tthrow new IllegalArgumentException(\"Current user is required\");\n",
+			"\t\t}\n",
+			"\t\treturn entityManager.createQuery(\n",
+			"\t\t\t\t\"select m from TenantMembership m where m.tenant.id = :tenantId and m.user.id = :userId\",\r\n",
+			"\t\t\t\tTenantMembership.class\n",
+			"\t\t\t)\n",
+			"\t\t\t.setParameter(\"tenantId\", session.tenant.id)\n",
+			"\t\t\t.setParameter(\"userId\", userId)\n",
+			"\t\t\t.getResultStream()\n",
+			"\t\t\t.findFirst()\n",
+			"\t\t\t.orElseThrow(() -> new IllegalArgumentException(\"Current user is not a workspace member\"));\n",
+			"\t}\n"
+		)
+	);
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let resp = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-java-query.txt",
+				"edits": [
+					{
+						"find": concat!(
+							"private TenantMembership requireMembership(Session session, UUID userId) {\n",
+							"\t\tif (userId == null) {\n",
+							"\t\t\tthrow new IllegalArgumentException(\"Current user is required\");\n",
+							"\t\t}\n",
+							"\t\treturn entityManager.createQuery(\n",
+							"\t\t\t\t\t\"select m from TenantMembership m where m.tenant.id = :tenantId and m.user.id = :userId\",\n",
+							"\t\t\t\t\tTenantMembership.class\n",
+							"\t\t\t)\n",
+							"\t\t\t.setParameter(\"tenantId\", session.tenant.id)\n",
+							"\t\t\t.setParameter(\"userId\", userId)\n",
+							"\t\t\t.getResultStream()\n",
+							"\t\t\t.findFirst()\n",
+							"\t\t\t.orElseThrow(() -> new IllegalArgumentException(\"Current user is not a workspace member\"));\n",
+							"\t}\n"
+						),
+						"replace": "it works\n"
+					}
+				]
+			}
+		})
+	);
+	let result = resp.get("result").expect("result");
+	assert_ne!(result.get("isError").and_then(Value::as_bool), Some(true), "{:?}", result);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(current, "it works\r\n");
+	assert!(!current.contains("requireMembership"));
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_matches_multiline_find_without_inner_indent() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-multiline-no-inner-indent.txt");
+	write_text(
+		&file,
+		concat!(
+			"return entityManager.createQuery(\n",
+			"\t\t\t\t\"select m from TenantMembership m where m.tenant.id = :tenantId and m.user.id = :userId\",\n",
+			"\t\t\t\tTenantMembership.class\n",
+			"\t\t\t)\n"
+		)
+	);
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let resp = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-multiline-no-inner-indent.txt",
+				"edits": [
+					{
+						"find": concat!(
+							"return entityManager.createQuery(\n",
+							"\"select m from TenantMembership m where m.tenant.id = :tenantId and m.user.id = :userId\",\n",
+							"TenantMembership.class\n",
+							")\n"
+						),
+						"replace": concat!(
+							"return entityManager.createQuery(\n",
+							"\"select m from TenantMembership m where m.tenant.id = :tenantId and m.user.id = :userId\",\n",
+							"TenantMembership.class\n",
+							")\n"
+						)
+					}
+				]
+			}
+		})
+	);
+	let result = resp.get("result").expect("result");
+	assert_ne!(result.get("isError").and_then(Value::as_bool), Some(true), "{:?}", result);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(
+		current,
+		concat!(
+			"return entityManager.createQuery(\n",
+			"\t\t\t\t\"select m from TenantMembership m where m.tenant.id = :tenantId and m.user.id = :userId\",\n",
+			"\t\t\t\tTenantMembership.class\n",
+			"\t\t\t)\n"
+		)
+	);
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_matches_java_query_with_crlf() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-java-query-crlf.txt");
+	write_text(
+		&file,
+		concat!(
+			"private TenantMembership requireMembership(Session session, UUID userId) {\r\n",
+			"\t\tif (userId == null) {\r\n",
+			"\t\t\tthrow new IllegalArgumentException(\"Current user is required\");\r\n",
+			"\t\t}\r\n",
+			"\t\treturn entityManager.createQuery(\r\n",
+			"\t\t\t\t\"select m from TenantMembership m where m.tenant.id = :tenantId and m.user.id = :userId\",\r\n",
+			"\t\t\t\tTenantMembership.class\r\n",
+			"\t\t\t)\r\n",
+			"\t\t\t.setParameter(\"tenantId\", session.tenant.id)\r\n",
+			"\t\t\t.setParameter(\"userId\", userId)\r\n",
+			"\t\t\t.getResultStream()\r\n",
+			"\t\t\t.findFirst()\r\n",
+			"\t\t\t.orElseThrow(() -> new IllegalArgumentException(\"Current user is not a workspace member\"));\r\n",
+			"\t}\r\n"
+		)
+	);
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let resp = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-java-query-crlf.txt",
+				"edits": [
+					{
+						"find": concat!(
+							"private TenantMembership requireMembership(Session session, UUID userId) {\n",
+							"\t\tif (userId == null) {\n",
+							"\t\t\tthrow new IllegalArgumentException(\"Current user is required\");\n",
+							"\t\t}\n",
+							"\t\treturn entityManager.createQuery(\n",
+							"\t\t\t\t\t\"select m from TenantMembership m where m.tenant.id = :tenantId and m.user.id = :userId\",\n",
+							"\t\t\t\t\tTenantMembership.class\n",
+							"\t\t\t)\n",
+							"\t\t\t.setParameter(\"tenantId\", session.tenant.id)\n",
+							"\t\t\t.setParameter(\"userId\", userId)\n",
+							"\t\t\t.getResultStream()\n",
+							"\t\t\t.findFirst()\n",
+							"\t\t\t.orElseThrow(() -> new IllegalArgumentException(\"Current user is not a workspace member\"));\n",
+							"\t}\n"
+						),
+						"replace": "it works\n"
+					}
+				]
+			}
+		})
+	);
+	let result = resp.get("result").expect("result");
+	assert_ne!(result.get("isError").and_then(Value::as_bool), Some(true), "{:?}", result);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(current, "it works\r\n");
+	assert!(!current.contains("requireMembership"));
+}
+
+#[test]
+fn edit_file_whitespace_tolerant_deletes_exact_llm_java_payload() {
+	let root = tempfile::tempdir().expect("tempdir");
+	let file = root.path().join("edit-whitespace-java-llm-delete.txt");
+	write_text(
+		&file,
+		concat!(
+			"\tprivate TenantMembership requireMembership(Session session, UUID userId) {\n",
+			"\t\tif (userId == null) {\n",
+			"\t\t\tthrow new IllegalArgumentException(\"Current user is required\");\n",
+			"\t\t}\n",
+			"\t\treturn entityManager.createQuery(\n",
+			"\t\t\t\t\"select m from TenantMembership m where m.tenant.id = :tenantId and m.user.id = :userId\",\n",
+			"\t\t\t\tTenantMembership.class\n",
+			"\t\t\t)\n",
+			"\t\t\t.setParameter(\"tenantId\", session.tenant.id)\n",
+			"\t\t\t.setParameter(\"userId\", userId)\n",
+			"\t\t\t.getResultStream()\n",
+			"\t\t\t.findFirst()\n",
+			"\t\t\t.orElseThrow(() -> new IllegalArgumentException(\"Current user is not a workspace member\"));\n",
+			"\t}\n"
+		)
+	);
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_EDIT_IGNORE_WHITESPACE", "true")]);
+	let resp = client.send(
+		"tools/call",
+		json!({
+			"name": "edit_file",
+			"arguments": {
+				"path": "edit-whitespace-java-llm-delete.txt",
+				"edits": [
+					{
+						"find": concat!(
+							"\tprivate TenantMembership requireMembership(Session session, UUID userId) {\n",
+							"\t\tif (userId == null) {\n",
+							"\t\t\tthrow new IllegalArgumentException(\"Current user is required\");\n",
+							"\t\t}\n",
+							"\t\treturn entityManager.createQuery(\n",
+							"\t\t\t\t\t\"select m from TenantMembership m where m.tenant.id = :tenantId and m.user.id = :userId\",\n",
+							"\t\t\t\t\tTenantMembership.class\n",
+							"\t\t\t)\n",
+							"\t\t\t.setParameter(\"tenantId\", session.tenant.id)\n",
+							"\t\t\t.setParameter(\"userId\", userId)\n",
+							"\t\t\t.getResultStream()\n",
+							"\t\t\t.findFirst()\n",
+							"\t\t\t.orElseThrow(() -> new IllegalArgumentException(\"Current user is not a workspace member\"));\n",
+							"\t}"
+						),
+						"replace": ""
+					}
+				]
+			}
+		})
+	);
+	let result = resp.get("result").expect("result");
+	assert_ne!(result.get("isError").and_then(Value::as_bool), Some(true), "{:?}", result);
+	let current = std::fs::read_to_string(&file).expect("read file");
+	assert_eq!(current, "\n");
+	assert!(!current.contains("requireMembership"));
 }
 
 #[test]
