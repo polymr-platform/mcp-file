@@ -1,4 +1,4 @@
-use crate::fs;
+use crate::{download, fs};
 use crate::protocol::{Request, Response};
 use anyhow::{anyhow, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -11,10 +11,11 @@ use opentelemetry_semantic_conventions::resource as semconv;
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tracing::{info_span, warn, Span};
 use tracing_opentelemetry::OpenTelemetryLayer;
+use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -100,6 +101,8 @@ struct CallConfig {
 	roots: Vec<CallRoot>,
 	default_root: PathBuf,
 	allow_escape: bool,
+	allow_local_http_urls: bool,
+	download_limits: download::Limits,
 	policy_active: bool,
 	denied_roots: Vec<PathBuf>,
 	find_limit: Option<usize>,
@@ -126,6 +129,8 @@ pub struct Config {
 	pub default_root: PathBuf,
 	pub default_root_canon: PathBuf,
 	pub allow_escape: bool,
+	pub allow_local_http_urls: bool,
+	download_limits: download::Limits,
 	pub find_limit: Option<usize>,
 	pub include_hidden: bool,
 	pub search_max_bytes: Option<usize>,
@@ -432,6 +437,8 @@ pub fn load_config() -> Result<Config> {
 		default_root,
 		default_root_canon,
 		allow_escape,
+		allow_local_http_urls: false,
+		download_limits: download::Limits::default(),
 		find_limit,
 		include_hidden,
 		search_max_bytes,
@@ -491,8 +498,11 @@ pub fn init_tracing(config: &Config) {
 	else {
 		None
 	};
-	let fmt_layer = tracing_subscriber::fmt::layer().with_target(false);
-	let subscriber = tracing_subscriber::registry().with(fmt_layer);
+	let fmt_layer = tracing_subscriber::fmt::layer().with_target(false).with_writer(std::io::stderr);
+	// Transport diagnostics can carry request URLs or TLS material.
+	let transport_filter = Targets::new().with_default(LevelFilter::TRACE)
+		.with_targets(["reqwest", "hyper", "hyper_util", "hyper_rustls", "rustls", "tower_http"].map(|target| (target, LevelFilter::OFF)));
+	let subscriber = tracing_subscriber::registry().with(transport_filter).with(fmt_layer);
 	if let Some(layer) = tracing_layer {
 		subscriber.with(layer).init();
 	}
@@ -1212,6 +1222,7 @@ fn tool_message(
 				format!("Delete finished: {} succeeded, {} failed", deleted_count, failed_count)
 			}
 		}
+		"download_file" => format!("Downloaded {} bytes.", get_u64(structured, "bytes_written").unwrap_or(0)),
 		"write_file" => {
 			let path = structured.get("path")
 				.and_then(Value::as_str)
@@ -1334,6 +1345,26 @@ fn config_schema() -> Value {
 					"required": ["path"]
 				}
 			},
+			"allow_local_http_urls": {
+				"type": "boolean",
+				"title": "Allow local HTTP(S) URLs",
+				"default": false,
+				"description": "Allow download_file to reach local and internal HTTP(S) URLs. A per-call policy value overrides this setting.",
+				"scope": "any",
+				"audience": "human"
+			},
+			"download_max_bytes": {
+				"type": "integer", "minimum": 1, "maximum": u64::MAX, "default": download::DEFAULT_MAX_BYTES,
+				"description": "Maximum raw response body bytes per download.", "scope": "any", "audience": "human"
+			},
+			"download_timeout_seconds": {
+				"type": "integer", "minimum": 1, "maximum": download::MAX_TIMEOUT_SECONDS, "default": download::DEFAULT_TIMEOUT_SECONDS,
+				"description": "Total download deadline in seconds, including redirects and body streaming.", "scope": "any", "audience": "human"
+			},
+			"download_max_redirects": {
+				"type": "integer", "minimum": 0, "maximum": u64::MAX, "default": download::DEFAULT_MAX_REDIRECTS,
+				"description": "Maximum redirects followed per download. Zero disallows all redirects.", "scope": "any", "audience": "human"
+			},
 			"allow_escape": {
 				"type": "boolean",
 				"description": "Allow paths outside configured roots.",
@@ -1446,6 +1477,12 @@ fn apply_config_override(base: Config, value: &Value, cwd: &PathBuf) -> Result<C
 				next.default_root = default_root;
 				next.default_root_canon = default_root_canon;
 			}
+			"allow_local_http_urls" => {
+				next.allow_local_http_urls = value.as_bool().ok_or_else(|| anyhow!("allow_local_http_urls must be a boolean"))?;
+			}
+			"download_max_bytes" | "download_timeout_seconds" | "download_max_redirects" => {
+				apply_download_limit(&mut next.download_limits, key, value)?;
+			}
 			"allow_escape" => {
 				if !value.is_null() {
 					next.allow_escape = value.as_bool().ok_or_else(|| anyhow!("allow_escape must be a boolean"))?;
@@ -1517,6 +1554,18 @@ fn apply_config_override(base: Config, value: &Value, cwd: &PathBuf) -> Result<C
 		}
 	}
 	Ok(next)
+}
+
+fn apply_download_limit(limits: &mut download::Limits, key: &str, value: &Value) -> Result<()> {
+	let (limit, min, max) = match key {
+		"download_max_bytes" => (&mut limits.max_bytes, 1, u64::MAX),
+		"download_timeout_seconds" => (&mut limits.timeout_seconds, 1, download::MAX_TIMEOUT_SECONDS),
+		"download_max_redirects" => (&mut limits.max_redirects, 0, u64::MAX),
+		_ => return Err(anyhow!("unknown download limit: {key}")),
+	};
+	*limit = value.as_u64().filter(|number| (min..=max).contains(number))
+		.ok_or_else(|| anyhow!("{key} must be an integer between {min} and {max}"))?;
+	Ok(())
 }
 
 fn parse_optional_usize_value(value: &Value, label: &str) -> Result<Option<usize>> {
@@ -1681,6 +1730,7 @@ fn build_glob_set(patterns: &[String]) -> Result<Option<GlobSet>> {
 
 fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<CallConfig> {
 	let policy = meta.get("policy");
+	let download = tool == "download_file";
 	let mut roots = Vec::new();
 	for root in &config.roots {
 		roots.push(build_call_root(root)?);
@@ -1692,12 +1742,14 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 		return Ok(
 			CallConfig {
 				roots: roots.into_iter()
-					.filter(|root| !root.blocked)
+					.filter(|root| download || !root.blocked)
 					.collect(),
 				default_root: config.default_root.clone(),
 				allow_escape: false,
+				allow_local_http_urls: overrides.allow_local_http_urls.unwrap_or(config.allow_local_http_urls),
+				download_limits: overrides.download_limits,
 				policy_active: true,
-				denied_roots: Vec::new(),
+				denied_roots: if download { denied_roots_for_tool(config, tool, meta) } else { Vec::new() },
 				find_limit: config.find_limit,
 				include_hidden,
 				search_max_bytes: config.search_max_bytes,
@@ -1717,10 +1769,9 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 			}
 		);
 	}
-	let allowed_roots = allowed_roots_for_tool(config, tool, meta);
 	let denied_roots = denied_roots_for_tool(config, tool, meta);
-	if !config.allow_escape {
-		for granted in allowed_roots {
+	if !config.allow_escape && !download {
+		for granted in allowed_roots_for_tool(config, tool, meta) {
 			roots.push(
 				CallRoot {
 					path: granted.clone(),
@@ -1745,6 +1796,8 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 			roots,
 			default_root: config.default_root.clone(),
 			allow_escape: config.allow_escape,
+			allow_local_http_urls: config.allow_local_http_urls,
+			download_limits: config.download_limits,
 			policy_active: false,
 			denied_roots,
 			find_limit: config.find_limit,
@@ -1789,6 +1842,8 @@ fn build_call_root(root: &RootConfig) -> Result<CallRoot> {
 
 #[derive(Default)]
 struct PolicyOverrides {
+	allow_local_http_urls: Option<bool>,
+	download_limits: download::Limits,
 	review_on_apply: Option<bool>,
 	include_hidden: Option<bool>,
 }
@@ -1796,11 +1851,18 @@ struct PolicyOverrides {
 fn apply_policy_to_roots(roots: &mut [CallRoot], policy: &Value, config: &Config) -> Result<PolicyOverrides> {
 	let obj = policy.as_object().ok_or_else(|| ProtocolError::new(-32602, "policy must be an object"))?;
 	let mut policy_roots: Vec<RootInput> = Vec::new();
-	let mut overrides = PolicyOverrides::default();
+	let mut overrides = PolicyOverrides { download_limits: config.download_limits, ..PolicyOverrides::default() };
 	for (key, value) in obj {
 		match key.as_str() {
 			"roots" => {
 				policy_roots = parse_root_inputs(value, true)?;
+			}
+			"allow_local_http_urls" => {
+				overrides.allow_local_http_urls = Some(value.as_bool().ok_or_else(|| ProtocolError::new(-32602, "allow_local_http_urls must be a boolean"))?);
+			}
+			"download_max_bytes" | "download_timeout_seconds" | "download_max_redirects" => {
+				apply_download_limit(&mut overrides.download_limits, key, value)
+					.map_err(|err| ProtocolError::new(-32602, err.to_string()))?;
 			}
 		"review_on_apply" => {
 			overrides.review_on_apply = Some(value.as_bool().ok_or_else(|| ProtocolError::new(-32602, "review_on_apply must be a boolean"))?);
@@ -1862,7 +1924,7 @@ fn normalize_root_path(path: &str, cwd: &PathBuf) -> PathBuf {
 fn tool_verb(tool: &str) -> Option<&'static str> {
 	match tool {
 		"list_roots" | "find_files" | "search_files" | "read_file" | "read_file_binary" | "read_multiple_files" | "read_multiple_files_binary" => Some("read"),
-		"write_file" | "edit_file" | "move_file" | "delete_file" => Some("write"),
+		"write_file" | "edit_file" | "move_file" | "delete_file" | "download_file" => Some("write"),
 		_ => None,
 	}
 }
@@ -2033,6 +2095,111 @@ fn resolve_path_for_call(call: &CallConfig, path_param: &str) -> Result<Resolved
 		absolute: checked,
 		root_index
 	})
+}
+
+async fn download_file_tool(call: &CallConfig, args: &Value, preview: bool) -> Result<Value> {
+	anyhow::ensure!(!preview, "download_file does not support preview");
+	anyhow::ensure!(
+		args.as_object().unwrap().keys().all(|key| matches!(
+			key.as_str(),
+			"url" | "destination_dir" | "filename" | "headers"
+		)),
+		"unknown download argument"
+	);
+	let raw = args
+		.get("destination_dir")
+		.and_then(Value::as_str)
+		.filter(|path| !path.is_empty())
+		.ok_or_else(|| anyhow!("destination_dir is required"))?;
+	let raw = Path::new(raw);
+	anyhow::ensure!(
+		!raw.components().any(|part| part == Component::ParentDir)
+			&& (raw.is_absolute()
+				|| raw
+					.components()
+					.all(|part| matches!(part, Component::Normal(_) | Component::CurDir))),
+		"invalid download directory"
+	);
+	let absolute = if raw.is_absolute() {
+		raw.to_path_buf()
+	}
+	else {
+		call.default_root.join(raw)
+	};
+	let absolute = fs::normalize_path(&absolute);
+	let root = call
+		.roots
+		.iter()
+		.filter_map(|root| {
+			let base = if absolute.starts_with(&root.path) {
+				&root.path
+			}
+			else {
+				&root.path_canon
+			};
+			absolute
+				.strip_prefix(base)
+				.ok()
+				.map(|relative| (root, relative, base.components().count()))
+		})
+		.max_by_key(|(_, _, depth)| *depth);
+	let (root, relative, _) = root.ok_or_else(|| anyhow!("path outside root"))?;
+	let destination = if relative.as_os_str().is_empty() {
+		root.path_canon.clone()
+	}
+	else {
+		root.path_canon.join(relative)
+	};
+	let check_path = |path: &Path| -> Result<()> {
+		let requested = absolute.join(path.strip_prefix(&destination)?);
+		if call
+			.denied_roots
+			.iter()
+			.any(|denied| path.starts_with(denied) || requested.starts_with(denied))
+		{
+			return Err(DeniedScopeError.into());
+		}
+		for root in &call.roots {
+			for relative in [
+				path.strip_prefix(&root.path_canon),
+				requested.strip_prefix(&root.path),
+			]
+			.into_iter()
+			.flatten()
+			{
+				let configured_path = root.path.join(relative);
+				if call
+					.denied_roots
+					.iter()
+					.any(|denied| configured_path.starts_with(denied))
+				{
+					return Err(DeniedScopeError.into());
+				}
+				let relative = relative.to_string_lossy();
+				anyhow::ensure!(
+					!root.blocked && is_path_allowed(root, &relative),
+					"path blocked by policy"
+				);
+				for ancestor in Path::new(relative.as_ref()).ancestors() {
+					let ancestor = ancestor.to_string_lossy();
+					anyhow::ensure!(
+						!root
+							.deny_set
+							.as_ref()
+							.is_some_and(|set| set.is_match(ancestor.as_ref())),
+						"path blocked by policy"
+					);
+					anyhow::ensure!(
+						!is_path_immutable(root, &ancestor),
+						"path is immutable; write operations are not allowed"
+					);
+				}
+			}
+		}
+		Ok(())
+	};
+	check_path(&destination)?;
+	download::file(args, &destination, call.allow_local_http_urls, call.download_limits, check_path).await
 }
 
 fn ensure_writable_root(call: &CallConfig, resolved: &ResolvedPath) -> Result<()> {
@@ -2365,6 +2532,32 @@ fn review_index_html() -> &'static str {
 
 fn tool_definitions(config: &Config) -> Vec<Value> {
 	let mut tools = vec![
+	json!({
+		"name": "download_file",
+		"description": "Download an HTTP(S) URL into an existing writable directory without replacing files.",
+		"annotations": { "scopes": ["download:file"], "group": "filesystem", "intentTemplate": "Download a file into {destination_dir}" },
+		"inputSchema": {
+			"type": "object",
+			"additionalProperties": false,
+			"required": ["url", "destination_dir"],
+			"properties": {
+				"url": { "type": "string", "description": "Absolute HTTP(S) URL." },
+				"destination_dir": { "type": "string", "description": "Existing directory in a configured writable root; relative to the default root." },
+				"filename": { "type": "string", "description": "Optional single filename; otherwise use the final URL basename or unnamed." },
+				"headers": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Optional safe HTTP request headers; dropped on cross-origin redirects." }
+			}
+		},
+		"outputSchema": {
+			"type": "object",
+			"required": ["path", "filename", "bytes_written"],
+			"properties": {
+				"path": { "type": "string", "description": "Absolute path of the downloaded file." },
+				"filename": { "type": "string" },
+				"bytes_written": { "type": "integer", "minimum": 0 },
+				"content_type": { "type": "string", "description": "Content-Type reported by the server, if present." }
+			}
+		}
+	}),
 	json!({
 		"name": "list_roots",
 		"description": "List configured roots",
@@ -2839,6 +3032,12 @@ async fn execute_tool(
 	let preview = parse_meta_preview(meta.get("preview"));
 	let call_config = resolve_call_config(config, meta, name)?;
 	let result = match name {
+		"download_file" => run_tool(
+			name,
+			&call_config,
+			None,
+			|| async { download_file_tool(&call_config, &args, preview).await }
+		).await,
 		"list_roots" => run_tool(
 			"list_roots",
 			&call_config,

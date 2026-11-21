@@ -1,3 +1,4 @@
+mod download;
 mod fs;
 mod protocol;
 mod server;

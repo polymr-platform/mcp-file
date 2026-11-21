@@ -76,11 +76,11 @@ Configuration sources are merged in this order (see SEP-1596 for config schema b
 1. Environment/CLI defaults
 2. `--config` / `MCP_CONFIG` JSON
 3. `initialize` params via `capabilities.experimental.configuration`
-4. Per-call `_meta.policy` restrictions
+4. Per-call `_meta.policy` overrides and restrictions
 
 The configuration schema is available in the initialize response (`configSchema`) and via `--print-config-schema`.
 JSON config and initialize configuration use `image_max_bytes`, `image_batch_max_bytes`, `audio_max_bytes`, `audio_batch_max_bytes`, `video_max_bytes`, `video_batch_max_bytes`, `pdf_max_bytes`, and `pdf_batch_max_bytes` (positive integer raw byte counts). Unlike text read limits, `0` and `null` are invalid; none can disable the cap or be overridden by per-call policy. Each media batch cap applies only to its own type, independently of text byte limits.
-Initialize capabilities include `capabilities.experimental.policy = true` to indicate policy support.
+Initialize capabilities include `capabilities.experimental.policy.enabled = true` to indicate policy support. `allow_local_http_urls` is a boolean checkbox in `configSchema` (`scope: "any"`, default `false`), available in JSON config, initialize configuration, and per-call policy. The [download limits](#download-files) are available through the same three sources.
 
 Custom schema metadata:
 
@@ -133,6 +133,7 @@ The server exposes tools via `tools/list` and `tools/call`:
 - `read_file_binary`: read file bytes as base64 with offset/limit (disabled by default; enable with `--enable-binary-read-tools`)
 - `read_multiple_files_binary`: read multiple files as base64 with per-file offset/limit and caps (disabled by default; enable with `--enable-binary-read-tools`)
 - `read_multiple_files`: read multiple text/image/audio/video/PDF files in original order with separate per-file and per-type batch caps
+- `download_file`: save an HTTP(S) response to an existing writable directory without replacing files
 - `write_file`: write changes (mode: `overwrite|append|prepend`)
 - `edit_file`: replace exact matches in a file
 - `list_roots`: list configured roots and per-call read grants
@@ -147,14 +148,40 @@ Notes:
 
 - Preview mode for `edit_file` is enabled via `_meta.preview` inside `tools/call` params.
 - `tools/list` includes `annotations.preview: true` for tools that support preview.
-- Tools accept `_meta.allowed_scopes` to allow per-call access to additional roots (string or array).
+- Filesystem read/write tools accept `_meta.allowed_scopes` to allow per-call access to additional roots (string or array); `download_file` stays within configured roots.
 - `find_files` and `search_files` skip hidden paths by default; set `include_hidden` (config, policy, or per-call) to include them.
 - Binary read tools are implemented but not exposed by default because most model clients cannot reliably consume opaque binary data (e.g. Excel). Enable them with `--enable-binary-read-tools` if needed. We may re-enable/expand for images/audio/video when model support improves.
+
+### Download files
+
+`download_file` takes `url`, `destination_dir`, and optional `filename` and `headers`. `destination_dir` is relative to the default root or absolute inside a configured root; it must already exist. Traversal and symlinked destination components are rejected. The call does not support preview, `allow_escape`, or grants to additional roots. Directory and final filename must pass the applicable deny, allow, immutable, blocked-root, and filesystem write-denial controls. The static `download:file` annotation is for clients; the server does not check grants for it.
+
+```json
+{
+	"name": "download_file",
+	"arguments": { "url": "http://127.0.0.1:8080/report.pdf", "destination_dir": "." },
+	"_meta": { "policy": { "allow_local_http_urls": true } }
+}
+```
+
+The policy boolean overrides configuration in either direction for this call only. Omit it to inherit the configured value. With it off, every hop requires a public IP; all DNS answers must pass that check and only those answers can be dialed. With it on, HTTP(S) can reach internal or loopback services. `file://`, URL userinfo, HTTPS downgrades, and implicit proxies are never allowed. TLS uses the bundled public roots.
+
+`headers` is a string map. Accepted headers include `Accept`, `Accept-Language`, `Accept-Encoding`, `Cache-Control`, `Pragma`, `User-Agent`, and `X-*` headers other than routing or method-override families. `Authorization`, `Cookie`, and custom headers with credential-like names require HTTPS. Do not put credentials in cleartext URLs or other headers. All caller-supplied headers are dropped on cross-origin redirects, with no automatic referrer or cookies. Requests use GET, with a fixed 5-second connect timeout and a fixed 10-second read timeout. No automatic decompression is performed.
+
+| Configuration / policy key | Default | Meaning |
+| --- | ---: | --- |
+| `download_max_bytes` | `67108864` (64 MiB) | Maximum raw final-response body bytes. Oversized declared lengths are rejected early, and streamed bytes are counted even without `Content-Length`. |
+| `download_timeout_seconds` | `60` | Total deadline in whole seconds, from before the first request (including DNS) through redirects and body streaming. It does not reset between hops or chunks. The fixed connect and read timeouts still apply. |
+| `download_max_redirects` | `5` | Maximum number of redirects followed, not counting the initial request. `0` allows only a direct response. |
+
+These keys accept JSON integers only. Bytes must be positive, redirects non-negative, both at most `18446744073709551615`; timeout must be between `1` and `4294967295` seconds. Zero never disables a limit. Per-call `_meta.policy` values replace the corresponding configured values for that call only and may increase or decrease them. Omitted keys inherit configuration. These keys are not tool arguments.
+
+An explicit filename must be a safe single name. Otherwise, the percent-decoded basename of the final URL is used if safe, or `unnamed`. `Content-Disposition` does not choose a filename. Staging uses an exclusive directory under the destination; successful transfers are published by a same-filesystem hard link (the destination filesystem must support it). Collisions use `report (1).pdf`, `report (2).pdf`, and so on, without overwriting existing entries. Successful results contain absolute `path`, `filename`, `bytes_written`, and the reported `content_type` when present as text. Failed transfers clean up staging; abrupt process termination can leave a staging directory. Configured root trees should not be writable or movable by untrusted local OS principals; handle-relative operations prevent symlink redirection but are not a sandbox against principals that can move already-open directories or alter mounts.
 
 ### Runtime Policy
 
 Calls can restrict access further with `_meta.policy`. Policy roots must match configured roots by `path`.
-Policy can only restrict, never expand.
+Filesystem policy can only restrict, never expand. Download network and transfer settings are independent per-call overrides.
 Policy cannot redefine roots or change the default root; tool results are relative to configured roots and must remain stable.
 Use `allow`/`deny` globs (and `immutable`) to narrow access instead.
 Policy may set `blocked: true` for a root, but the default root cannot be blocked.
@@ -188,8 +215,8 @@ Example:
 When a policy is present:
 
 - any root with `blocked: true` is excluded entirely
-- allow/deny are applied to all operations (list/read/write/edit/move/delete/search/find)
-- immutable applies only to write/edit/move/delete (read/search/find still work)
+- allow/deny apply to all filesystem operations, including downloads
+- immutable applies to write/edit/move/delete/download (read/search/find still work)
 - granted scopes are ignored
 
 ## MCP Extensions
@@ -210,14 +237,14 @@ Some tools expose preview artifacts through MCP resources.
 
 Tools include an `annotations` object to help clients choose the right tool.
 
-- `scopes`: `read:file` or `write:file`
+- `scopes`: `read:file`, `write:file`, or `download:file`
 - `priority`: `edit_file` is `1` and `write_file` is `0` (prefer edit_file)
 - `group`: `filesystem`
 - `intentTemplate`: optional, user-facing EBNF-like template describing the tool's action; supports optional segments `[...]` and dotted placeholders like `{paths.path}` (middleware can expand arrays).
 
 ### Requested/Granted Scopes
 
-When a request is outside the configured root or allowed roots (and `allow_escape` is off), the error response includes:
+When a supported read or write request is outside the configured root or allowed roots (and `allow_escape` is off), the error response includes:
 
 - `_meta.requested_scopes`: array of scope strings, e.g. `read:file:/abs/root` or `write:file:/abs/root`
 

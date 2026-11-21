@@ -22,6 +22,10 @@ impl RpcClient {
 		command
 			.arg("--root")
 			.arg(root)
+			.env_remove("MCP_CONFIG")
+			.env_remove("MCP_ALLOWED_ROOTS")
+			.env("MCP_ALLOW_ESCAPE", "false")
+			.env("MCP_OTEL_ENABLED", "false")
 			.stdin(Stdio::piped())
 			.stdout(Stdio::piped());
 		for (key, value) in envs {
@@ -1491,4 +1495,662 @@ fn media_config_sources_and_schema() {
 			assert!(!output.status.success(), "{key}");
 		}
 	}
+}
+
+fn download_listener() -> std::net::TcpListener {
+	let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	listener.set_nonblocking(true).unwrap();
+	listener
+}
+
+fn download_exchange(
+	listener: &std::net::TcpListener,
+	respond: impl FnOnce(String, &mut std::net::TcpStream),
+) {
+	use std::time::{Duration, Instant};
+	let deadline = Instant::now() + Duration::from_secs(10);
+	let mut stream = loop {
+		match listener.accept() {
+			Ok((stream, _)) => break stream,
+			Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+				assert!(
+					Instant::now() < deadline,
+					"fixture timed out waiting for connection: {err}"
+				);
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			Err(err) => panic!("fixture accept: {err}"),
+		}
+	};
+	stream.set_nonblocking(false).unwrap();
+	stream
+		.set_read_timeout(Some(Duration::from_secs(5)))
+		.unwrap();
+	stream
+		.set_write_timeout(Some(Duration::from_secs(5)))
+		.unwrap();
+	let mut request = String::new();
+	let mut reader = BufReader::new(&stream);
+	loop {
+		let start = request.len();
+		assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+		if &request[start..] == "\r\n" {
+			break;
+		}
+	}
+	respond(request, &mut stream);
+}
+
+fn download_call(client: &mut RpcClient, args: Value, meta: Value) -> Value {
+	client.send(
+		"tools/call",
+		json!({"name": "download_file", "arguments": args, "_meta": meta}),
+	)
+}
+
+const DOWNLOAD_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 3\r\nConnection: close\r\n\r\npdf";
+
+#[test]
+fn download_file_discovery_and_policy_precedence() {
+	let root = tempfile::tempdir().unwrap();
+	let fixture = download_listener();
+	let addr = fixture.local_addr().unwrap();
+	let args = json!({"url": format!("http://localhost:{}/report.pdf?secret=not-in-errors", addr.port()), "destination_dir": "."});
+	let mut client =
+		RpcClient::spawn_with_env(root.path(), &[("HTTP_PROXY", &format!("http://{addr}"))]);
+	let init = client.send("initialize", json!({}));
+	assert_eq!(
+		init["result"]["capabilities"]["experimental"]["policy"]["enabled"],
+		true
+	);
+	let properties = &init["result"]["configSchema"]["properties"];
+	let schema = &properties["allow_local_http_urls"];
+	assert_eq!(
+		(
+			schema["type"].as_str(),
+			schema["default"].as_bool(),
+			schema["scope"].as_str()
+		),
+		(Some("boolean"), Some(false), Some("any"))
+	);
+	let tools = client.send("tools/list", json!({}));
+	let tool = tools["result"]["tools"]
+		.as_array()
+		.unwrap()
+		.iter()
+		.find(|tool| tool["name"] == "download_file")
+		.unwrap();
+	assert_eq!(tool["annotations"]["scopes"], json!(["download:file"]));
+	assert!(tool["inputSchema"]["properties"]
+		.get("allow_local_http_urls")
+		.is_none());
+	for (key, min, default) in [
+		("download_max_bytes", 1, 67_108_864),
+		("download_timeout_seconds", 1, 60),
+		("download_max_redirects", 0, 5),
+	] {
+		assert_eq!(properties[key]["type"], "integer");
+		assert_eq!(properties[key]["scope"], "any");
+		assert_eq!(properties[key]["audience"], "human");
+		assert_eq!(properties[key]["minimum"], min);
+		assert_eq!(properties[key]["default"], default);
+		assert!(tool["inputSchema"]["properties"].get(key).is_none());
+	}
+	let deny = |client: &mut RpcClient, meta| {
+		let denied = download_call(client, args.clone(), meta);
+		assert_eq!(denied["result"]["isError"], true, "{denied}");
+		assert!(denied.to_string().contains("not public"));
+		assert!(!denied.to_string().contains("not-in-errors"));
+	};
+	deny(&mut client, json!({"allowed_scopes": ["download:file"]}));
+	for value in [Value::Null, json!("true"), json!(1)] {
+		assert_eq!(
+			download_call(
+				&mut client,
+				args.clone(),
+				json!({"policy":{"allow_local_http_urls":value}})
+			)["error"]["code"],
+			-32602
+		);
+	}
+	assert_eq!(
+		fixture.accept().unwrap_err().kind(),
+		std::io::ErrorKind::WouldBlock
+	);
+	let server = std::thread::spawn(move || {
+		for _ in 0..3 {
+			download_exchange(&fixture, |request, stream| {
+				assert!(
+					request.starts_with("GET /report.pdf?")
+						&& request
+							.to_ascii_lowercase()
+							.contains("\r\nhost: localhost:")
+				);
+				stream.write_all(DOWNLOAD_OK).unwrap();
+			});
+		}
+		assert_eq!(
+			fixture.accept().unwrap_err().kind(),
+			std::io::ErrorKind::WouldBlock
+		);
+	});
+	let result = download_call(
+		&mut client,
+		args.clone(),
+		json!({"policy":{"allow_local_http_urls":true},"denied_scopes":["download:file"]}),
+	);
+	let content = &result["result"]["structuredContent"];
+	assert_eq!(content["filename"], "report.pdf", "{result}");
+	assert_eq!(
+		content["path"],
+		json!(root.path().canonicalize().unwrap().join("report.pdf"))
+	);
+	assert_eq!(content["bytes_written"], 3);
+	assert_eq!(content["content_type"], "application/pdf");
+	assert_eq!(
+		std::fs::read(root.path().join("report.pdf")).unwrap(),
+		b"pdf"
+	);
+	deny(&mut client, json!({}));
+	let config = root.path().join("config.json");
+	write_text(&config, r#"{"allow_local_http_urls":true}"#);
+	let mut client =
+		RpcClient::spawn_with_env(root.path(), &[("MCP_CONFIG", config.to_str().unwrap())]);
+	assert_eq!(
+		download_call(&mut client, args.clone(), json!({}))["result"]["structuredContent"]
+			["filename"],
+		"report (1).pdf"
+	);
+	deny(
+		&mut client,
+		json!({"policy":{"allow_local_http_urls":false}}),
+	);
+	assert_eq!(
+		download_call(&mut client, args.clone(), json!({"policy":{}}))["result"]
+			["structuredContent"]["filename"],
+		"report (2).pdf"
+	);
+	client.send(
+		"initialize",
+		json!({"capabilities":{"experimental":{"configuration":{"allow_local_http_urls":false}}}}),
+	);
+	deny(&mut client, json!({}));
+	server.join().unwrap();
+}
+
+#[test]
+fn download_file_redirects_headers_and_filenames() {
+	let root = tempfile::tempdir().unwrap();
+	let start = download_listener();
+	let final_site = download_listener();
+	let target = final_site.local_addr().unwrap();
+	let origin = start.local_addr().unwrap();
+	let server = std::thread::spawn(move || {
+		download_exchange(&start, |request, stream| {
+			assert!(
+				request.starts_with("GET /start ")
+					&& request
+						.to_ascii_lowercase()
+						.contains("\r\nx-fixture: safe\r\n")
+			);
+			write!(stream, "HTTP/1.1 302 Found\r\nLocation: /same-origin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+		});
+		download_exchange(&start, |request, stream| {
+			assert!(
+				request.starts_with("GET /same-origin ")
+					&& request
+						.to_ascii_lowercase()
+						.contains("\r\nx-fixture: safe\r\n")
+			);
+			write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target}/report%20final.pdf?ignore=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+		});
+		download_exchange(&final_site, |request, stream| {
+			assert!(
+				request.starts_with("GET /report%20final.pdf?ignore=1 ")
+					&& !request.to_ascii_lowercase().contains("x-fixture")
+			);
+			stream.write_all(DOWNLOAD_OK).unwrap();
+		});
+		for _ in 0..3 {
+			download_exchange(&start, |_, stream| stream.write_all(DOWNLOAD_OK).unwrap());
+		}
+	});
+	let mut client = RpcClient::spawn(root.path());
+	let meta = json!({"policy":{"allow_local_http_urls":true}});
+	let base = format!("http://{origin}");
+	let first = download_call(
+		&mut client,
+		json!({"url":format!("{base}/start"),"destination_dir":".","headers":{"X-Fixture":"safe"}}),
+		meta.clone(),
+	);
+	assert_eq!(
+		first["result"]["structuredContent"]["filename"], "report final.pdf",
+		"{first}"
+	);
+	for (path, filename, expected) in [
+		("/", None, "unnamed"),
+		("/%2Fescape", None, "unnamed (1)"),
+		("/other.pdf", Some("explicit.pdf"), "explicit.pdf"),
+	] {
+		let mut args = json!({"url":format!("{base}{path}"),"destination_dir":"."});
+		if let Some(filename) = filename {
+			args["filename"] = json!(filename);
+		}
+		let result = download_call(&mut client, args, meta.clone());
+		assert_eq!(
+			result["result"]["structuredContent"]["filename"], expected,
+			"{result}"
+		);
+	}
+	server.join().unwrap();
+}
+
+#[test]
+fn download_file_rejects_unsafe_requests_without_dialing() {
+	let root = tempfile::tempdir().unwrap();
+	let fixture = download_listener();
+	let addr = fixture.local_addr().unwrap();
+	let args = json!({"url":format!("http://{addr}/report.pdf"),"destination_dir":"."});
+	let mut client = RpcClient::spawn(root.path());
+	let meta = json!({"policy":{"allow_local_http_urls":true}});
+	for (key, value) in [
+		("url", json!("file:///tmp/not-a-download")),
+		("url", json!(format!("http://user:secret@{addr}/"))),
+		("url", json!(format!("http:////{addr}/"))),
+		("filename", json!("../escape")),
+		("filename", json!("dir\\file")),
+		("filename", json!("NUL.txt")),
+		("headers", json!({"Host":"example.invalid"})),
+		("headers", json!({"X-Test":"value\r\nextra: secret"})),
+		("headers", json!({"Authorization":"Bearer secret"})),
+		("headers", json!({"X-Api-Key":"secret"})),
+		("allow_local_http_urls", json!(true)),
+		("download_max_bytes", json!(1)),
+		("download_timeout_seconds", json!(1)),
+		("download_max_redirects", json!(0)),
+	] {
+		let mut rejected = args.clone();
+		rejected[key] = value;
+		let result = download_call(&mut client, rejected, meta.clone());
+		assert_eq!(result["result"]["isError"], true, "{result}");
+		assert!(!result.to_string().contains("secret"), "{result}");
+	}
+	assert_eq!(
+		fixture.accept().unwrap_err().kind(),
+		std::io::ErrorKind::WouldBlock
+	);
+	assert_eq!(root.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn download_file_failed_transfer_cleans_up() {
+	let root = tempfile::tempdir().unwrap();
+	let fixture = download_listener();
+	let address = fixture.local_addr().unwrap();
+	let server = std::thread::spawn(move || {
+		for reply in [
+			"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nshort",
+			"HTTP/1.1 200 OK\r\nContent-Length: 67108865\r\nConnection: close\r\n\r\n",
+			"HTTP/1.1 302 Found\r\nLocation: file:///not-allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+		] {
+			download_exchange(&fixture, |_, stream| stream.write_all(reply.as_bytes()).unwrap());
+		}
+	});
+	let mut client = RpcClient::spawn(root.path());
+	for message in ["failed to read download body", "download exceeds byte limit", "an absolute HTTP(S) URL is required"] {
+		let failed = download_call(
+			&mut client,
+			json!({"url":format!("http://{address}/report.pdf"),"destination_dir":"."}),
+			json!({"policy":{"allow_local_http_urls":true}}),
+		);
+		assert_eq!(failed["result"]["isError"], true, "{failed}");
+		assert!(failed.to_string().contains(message), "{failed}");
+		assert_eq!(root.path().read_dir().unwrap().count(), 0);
+	}
+	server.join().unwrap();
+}
+
+#[test]
+fn download_file_concurrent_collision_does_not_replace() {
+	let root = tempfile::tempdir().unwrap();
+	write_text(&root.path().join("report.pdf"), "existing");
+	let fixture = download_listener();
+	let addr = fixture.local_addr().unwrap();
+	let server = std::thread::spawn(move || {
+		let mut streams = Vec::new();
+		for _ in 0..2 {
+			download_exchange(&fixture, |_, stream| {
+				streams.push(stream.try_clone().unwrap())
+			});
+		}
+		for mut stream in streams {
+			stream.write_all(DOWNLOAD_OK).unwrap();
+		}
+	});
+	let filenames = std::thread::scope(|scope| {
+		let download = || {
+			let mut client = RpcClient::spawn(root.path());
+			let response = download_call(
+				&mut client,
+				json!({"url":format!("http://{addr}/report.pdf"),"destination_dir":"."}),
+				json!({"policy":{"allow_local_http_urls":true}}),
+			);
+			response["result"]["structuredContent"]["filename"]
+				.as_str()
+				.unwrap_or_else(|| panic!("{response}"))
+				.to_owned()
+		};
+		let a = scope.spawn(download);
+		let b = scope.spawn(download);
+		let mut names = [a.join().unwrap(), b.join().unwrap()];
+		names.sort();
+		names
+	});
+	server.join().unwrap();
+	assert_eq!(filenames, ["report (1).pdf", "report (2).pdf"]);
+	assert_eq!(
+		std::fs::read(root.path().join("report.pdf")).unwrap(),
+		b"existing"
+	);
+	for file in filenames {
+		assert_eq!(std::fs::read(root.path().join(file)).unwrap(), b"pdf");
+	}
+	assert_eq!(root.path().read_dir().unwrap().count(), 3);
+}
+
+#[test]
+fn download_file_preserves_write_confinement_and_policy() {
+	let owned = tempfile::tempdir().unwrap();
+	let root = owned.path().join("root");
+	let outside = owned.path().join("outside");
+	for path in [
+		root.join("readonly"),
+		root.join("denied"),
+		root.join("nested"),
+		outside.clone(),
+	] {
+		std::fs::create_dir_all(path).unwrap();
+	}
+	let fixture = download_listener();
+	let addr = fixture.local_addr().unwrap();
+	let mut client = RpcClient::spawn(&root);
+	let init = client.send(
+		"initialize",
+		json!({"capabilities":{"experimental":{"configuration":{
+			"allow_escape":true,"allow_local_http_urls":true,"roots":[
+				{"path": root, "default": true, "immutable": ["readonly", "blocked.pdf"], "deny": ["denied"]},
+				{"path": root.join("nested")}
+			]
+		}}}}),
+	);
+	assert!(init.get("error").is_none(), "{init}");
+	let call = |client: &mut RpcClient, dir: &Path, filename, meta| {
+		let result = download_call(
+			client,
+			json!({"url":format!("http://{addr}/report.pdf"),"destination_dir":dir,"filename":filename}),
+			meta,
+		);
+		assert_eq!(result["result"]["isError"], true, "{result}");
+		assert!(result["result"]["_meta"].get("requested_scopes").is_none());
+	};
+	call(
+		&mut client,
+		&outside,
+		"report.pdf",
+		json!({"allowed_scopes":[format!("write:file:{}", outside.display())]}),
+	);
+	call(
+		&mut client,
+		Path::new("../outside"),
+		"report.pdf",
+		json!({}),
+	);
+	call(&mut client, Path::new("readonly"), "report.pdf", json!({}));
+	call(&mut client, Path::new("denied"), "report.pdf", json!({}));
+	call(&mut client, Path::new("."), "blocked.pdf", json!({}));
+	call(
+		&mut client,
+		Path::new("nested"),
+		"report.pdf",
+		json!({"policy":{"roots":[{"path":root.join("nested"),"blocked":true}]}}),
+	);
+	call(
+		&mut client,
+		Path::new("."),
+		"report.pdf",
+		json!({"policy":{},"denied_scopes":[format!("write:file:{}",root.display())]}),
+	);
+	#[cfg(unix)]
+	{
+		std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+		call(&mut client, Path::new("link"), "report.pdf", json!({}));
+	}
+	assert_eq!(
+		fixture.accept().unwrap_err().kind(),
+		std::io::ErrorKind::WouldBlock
+	);
+	assert_eq!(outside.read_dir().unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn download_file_rejects_directory_swap_during_transfer() {
+	let owned = tempfile::tempdir().unwrap();
+	let root = owned.path().join("root");
+	let dest = root.join("dest");
+	let outside = owned.path().join("outside");
+	std::fs::create_dir_all(&dest).unwrap();
+	std::fs::create_dir(&outside).unwrap();
+	let fixture = download_listener();
+	let addr = fixture.local_addr().unwrap();
+	let moved = root.join("moved");
+	let mut client = RpcClient::spawn(&root);
+	std::thread::scope(|scope| {
+		let server = scope.spawn(|| {
+			download_exchange(&fixture, |_, stream| {
+				stream
+					.write_all(
+						b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\np",
+					)
+					.unwrap();
+				let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+				while dest.read_dir().unwrap().count() == 0 {
+					assert!(
+						std::time::Instant::now() < deadline,
+						"download did not stage"
+					);
+					std::thread::sleep(std::time::Duration::from_millis(5));
+				}
+				std::fs::rename(&dest, &moved).unwrap();
+				std::os::unix::fs::symlink(&outside, &dest).unwrap();
+				stream.write_all(b"df").unwrap();
+			})
+		});
+		let result = download_call(
+			&mut client,
+			json!({"url":format!("http://{addr}/report.pdf"),"destination_dir":"dest"}),
+			json!({"policy":{"allow_local_http_urls":true}}),
+		);
+		server.join().unwrap();
+		assert_eq!(result["result"]["isError"], true, "{result}");
+	});
+	assert_eq!(outside.read_dir().unwrap().count(), 0);
+	assert_eq!(moved.read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn download_limits_reject_invalid_config_and_policy_values() {
+	let root = tempfile::tempdir().unwrap();
+	let config = root.path().join("config.json");
+	let fixture = download_listener();
+	let addr = fixture.local_addr().unwrap();
+	let args = json!({"url":format!("http://{addr}/report.pdf"),"destination_dir":"."});
+	let mut client = RpcClient::spawn(root.path());
+	for (key, min, max) in [
+		("download_max_bytes", 1, u64::MAX),
+		("download_timeout_seconds", 1, u64::from(u32::MAX)),
+		("download_max_redirects", 0, u64::MAX),
+	] {
+		let mut invalid = vec!["null", "true", "-1", "1.5", "1.0", "1e2", "\"1\"", "[]", "18446744073709551616"];
+		if min == 1 {
+			invalid.push("0");
+		}
+		if key == "download_timeout_seconds" {
+			invalid.push("4294967296");
+		}
+		for raw in invalid {
+			let config_json = format!(r#"{{"{key}":{raw}}}"#);
+			write_text(&config, &config_json);
+			let output = Command::new(env!("CARGO_BIN_EXE_mcp-fs"))
+				.arg("--root").arg(root.path()).arg("--config").arg(&config)
+				.env("MCP_OTEL_ENABLED", "false").output().unwrap();
+			assert!(!output.status.success(), "{config_json}");
+			assert!(String::from_utf8_lossy(&output.stderr).contains(key), "{output:?}");
+			let value: Value = serde_json::from_str(&config_json).unwrap();
+			let init = client.send("initialize", json!({"capabilities":{"experimental":{"configuration":value}}}));
+			assert_eq!(init["error"]["code"], -32602, "{init}");
+			assert!(init["error"]["message"].as_str().unwrap().contains(key), "{init}");
+			let mut policy = value;
+			policy["allow_local_http_urls"] = json!(true);
+			let failed = download_call(&mut client, args.clone(), json!({"policy":policy}));
+			assert_eq!(failed["error"]["code"], -32602, "{failed}");
+			assert!(failed["error"]["message"].as_str().unwrap().contains(key), "{failed}");
+		}
+		for value in [min, max] {
+			let init = client.send("initialize", json!({"capabilities":{"experimental":{"configuration":{key:value}}}}));
+			assert!(init.get("result").is_some(), "{init}");
+			assert_eq!(init["result"]["configSchema"]["properties"][key]["maximum"], max);
+		}
+	}
+	assert_eq!(fixture.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn download_byte_limit_config_initialize_and_policy() {
+	let root = tempfile::tempdir().unwrap();
+	let config = tempfile::tempdir().unwrap();
+	let path = config.path().join("config.json");
+	write_text(&path, r#"{"allow_local_http_urls":true,"download_max_bytes":2}"#);
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_CONFIG", path.to_str().unwrap())]);
+	let fixture = download_listener();
+	let addr = fixture.local_addr().unwrap();
+	let args = json!({"url":format!("http://{addr}/report.pdf"),"destination_dir":"."});
+	let server = std::thread::spawn(move || {
+		download_exchange(&fixture, |_, stream| stream.write_all(DOWNLOAD_OK).unwrap());
+		for _ in 0..4 {
+			download_exchange(&fixture, |_, stream| {
+				stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\npd\r\n1\r\nf\r\n0\r\n\r\n").unwrap();
+			});
+		}
+	});
+	let rejected = |response: Value, files| {
+		assert_eq!(response["result"]["isError"], true, "{response}");
+		assert!(response.to_string().contains("download exceeds byte limit"), "{response}");
+		assert_eq!(root.path().read_dir().unwrap().count(), files);
+	};
+	rejected(download_call(&mut client, args.clone(), json!({})), 0);
+	rejected(download_call(&mut client, args.clone(), json!({"policy":{}})), 0);
+	let result = download_call(&mut client, args.clone(), json!({"policy":{"download_max_bytes":3}}));
+	assert_eq!(result["result"]["structuredContent"]["bytes_written"], 3, "{result}");
+	assert_eq!(std::fs::read(root.path().join("report.pdf")).unwrap(), b"pdf");
+	let init = client.send("initialize", json!({"capabilities":{"experimental":{"configuration":{"download_max_bytes":3}}}}));
+	assert!(init.get("result").is_some(), "{init}");
+	rejected(download_call(&mut client, args.clone(), json!({"policy":{"download_max_bytes":2}})), 1);
+	let result = download_call(&mut client, args, json!({}));
+	assert_eq!(result["result"]["structuredContent"]["bytes_written"], 3, "{result}");
+	assert_eq!(std::fs::read(root.path().join("report (1).pdf")).unwrap(), b"pdf");
+	server.join().unwrap();
+}
+
+#[test]
+fn download_redirect_limit_counts_only_followed_hops() {
+	let root = tempfile::tempdir().unwrap();
+	let fixture = download_listener();
+	let addr = fixture.local_addr().unwrap();
+	let server = std::thread::spawn(move || {
+		for (redirects, followed) in [(5, 5), (6, 5), (1, 0), (0, 0), (1, 1), (1, 0)] {
+			for hop in 0..=followed {
+				download_exchange(&fixture, |request, stream| {
+					let left = redirects - hop;
+					assert!(request.starts_with(&format!("GET /{left} ")), "{request}");
+					if left == 0 {
+						stream.write_all(DOWNLOAD_OK).unwrap();
+					}
+					else {
+						write!(stream, "HTTP/1.1 302 Found\r\nLocation: /{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", left - 1).unwrap();
+					}
+				});
+			}
+		}
+		assert_eq!(fixture.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+	});
+	let mut client = RpcClient::spawn(root.path());
+	let call = |client: &mut RpcClient, redirects, limit, success| {
+		let mut policy = json!({"allow_local_http_urls":true});
+		if let Some(limit) = limit {
+			policy["download_max_redirects"] = json!(limit);
+		}
+		let result = download_call(client, json!({"url":format!("http://{addr}/{redirects}"),"destination_dir":"."}), json!({"policy":policy}));
+		if success {
+			assert_eq!(result["result"]["structuredContent"]["bytes_written"], 3, "{result}");
+		}
+		else {
+			assert_eq!(result["result"]["isError"], true, "{result}");
+			assert!(result.to_string().contains("too many download redirects"), "{result}");
+		}
+	};
+	call(&mut client, 5, None, true);
+	call(&mut client, 6, None, false);
+	let init = client.send("initialize", json!({"capabilities":{"experimental":{"configuration":{"download_max_redirects":0}}}}));
+	assert!(init.get("result").is_some(), "{init}");
+	call(&mut client, 1, None, false);
+	call(&mut client, 0, None, true);
+	call(&mut client, 1, Some(1), true);
+	call(&mut client, 1, None, false);
+	assert_eq!(root.path().read_dir().unwrap().count(), 3);
+	server.join().unwrap();
+}
+
+#[test]
+fn download_timeout_covers_redirect_and_streaming_together() {
+	use std::io::{ErrorKind, Read};
+	use std::time::Duration;
+	let root = tempfile::tempdir().unwrap();
+	let config = tempfile::tempdir().unwrap();
+	let path = config.path().join("config.json");
+	write_text(&path, r#"{"allow_local_http_urls":true,"download_timeout_seconds":1}"#);
+	let mut client = RpcClient::spawn_with_env(root.path(), &[("MCP_CONFIG", path.to_str().unwrap())]);
+	let fixture = download_listener();
+	let addr = fixture.local_addr().unwrap();
+	let server = std::thread::spawn(move || {
+		for times_out in [true, false] {
+			download_exchange(&fixture, |request, stream| {
+				assert!(request.starts_with("GET /start "));
+				std::thread::sleep(Duration::from_millis(650));
+				stream.write_all(b"HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+			});
+			download_exchange(&fixture, |request, stream| {
+				assert!(request.starts_with("GET /end "));
+				stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\np").unwrap();
+				stream.set_read_timeout(Some(Duration::from_millis(650))).unwrap();
+				if times_out {
+					assert_eq!(stream.read(&mut [0]).unwrap(), 0, "client did not close at its deadline");
+				}
+				else {
+					let err = stream.read(&mut [0]).unwrap_err();
+					assert!(matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut), "{err}");
+					stream.write_all(b"df").unwrap();
+				}
+			});
+		}
+	});
+	let args = json!({"url":format!("http://{addr}/start"),"destination_dir":"."});
+	let failed = download_call(&mut client, args.clone(), json!({}));
+	assert_eq!(failed["result"]["isError"], true, "{failed}");
+	assert!(failed.to_string().contains("download timed out"), "{failed}");
+	assert_eq!(root.path().read_dir().unwrap().count(), 0);
+	let result = download_call(&mut client, args, json!({"policy":{"download_timeout_seconds":3}}));
+	assert_eq!(result["result"]["structuredContent"]["bytes_written"], 3, "{result}");
+	assert_eq!(std::fs::read(root.path().join("end")).unwrap(), b"pdf");
+	server.join().unwrap();
 }
