@@ -751,10 +751,16 @@ fn resources_read(req: &Request) -> Result<Value> {
 	Err(ProtocolError::new(-32000, "resource not found").into())
 }
 
-fn media_file_uri(path: &std::path::Path) -> String {
-	use std::os::unix::ffi::OsStrExt;
+#[cfg(windows)]
+fn media_file_uri(path: &Path) -> Option<String> {
+	url::Url::from_file_path(path).map(Into::into)
+		.map_err(|_| warn!("could not convert media path to a file URI")).ok()
+}
+
+#[cfg(not(windows))]
+fn media_file_uri(path: &Path) -> Option<String> {
 	let mut uri = String::from("file://");
-	for byte in path.as_os_str().as_bytes() {
+	for byte in path.as_os_str().as_encoded_bytes() {
 		if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'.' | b'_' | b'~') {
 			uri.push(*byte as char);
 		}
@@ -762,7 +768,7 @@ fn media_file_uri(path: &std::path::Path) -> String {
 			uri.push_str(&format!("%{:02X}", byte));
 		}
 	}
-	uri
+	Some(uri)
 }
 
 fn tool_success(
