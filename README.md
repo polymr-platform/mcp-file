@@ -78,6 +78,8 @@ Configuration sources are merged in this order (see SEP-1596 for config schema b
 3. `initialize` params via `capabilities.experimental.configuration`
 4. Per-call `_meta.policy` overrides and restrictions
 
+When a JSON config or `initialize` configuration supplies `roots`, it replaces the previous list. If the list is empty or no entry has `default: true`, relative paths use the server's startup working directory. Other configured roots remain available by absolute path.
+
 The configuration schema is available in the initialize response (`configSchema`) and via `--print-config-schema`.
 JSON config and initialize configuration use `image_max_bytes`, `image_batch_max_bytes`, `audio_max_bytes`, `audio_batch_max_bytes`, `video_max_bytes`, `video_batch_max_bytes`, `pdf_max_bytes`, and `pdf_batch_max_bytes` (positive integer raw byte counts). Unlike text read limits, `0` and `null` are invalid; none can disable the cap or be overridden by per-call policy. Each media batch cap applies only to its own type, independently of text byte limits.
 Initialize capabilities include `capabilities.experimental.policy.enabled = true` to indicate policy support. `allow_local_http_urls` is a boolean checkbox in `configSchema` (`scope: "any"`, default `false`), available in JSON config, initialize configuration, and per-call policy. The [download limits](#download-files) are available through the same three sources.

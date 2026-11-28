@@ -17,11 +17,13 @@ impl RpcClient {
 		Self::spawn_with_env(root, &[])
 	}
 	fn spawn_with_env(root: &Path, envs: &[(&str, &str)]) -> Self {
-		let bin = env!("CARGO_BIN_EXE_mcp-fs");
-		let mut command = Command::new(bin);
+		let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-fs"));
+		command.arg("--root").arg(root);
+		Self::spawn_command(command, envs)
+	}
+	fn spawn_command(mut command: Command, envs: &[(&str, &str)]) -> Self {
 		command
-			.arg("--root")
-			.arg(root)
+			.env_remove("MCP_ROOT")
 			.env_remove("MCP_CONFIG")
 			.env_remove("MCP_ALLOWED_ROOTS")
 			.env("MCP_ALLOW_ESCAPE", "false")
@@ -96,6 +98,72 @@ fn write_text(path: &Path, contents: &str) {
 
 fn text_lines(count: usize) -> String {
 	(1..=count).map(|n| format!("line {}", n)).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn working_directory_is_the_fallback_default_root() {
+	let cwd = tempfile::tempdir().unwrap();
+	let extra = tempfile::tempdir().unwrap();
+	write_text(&cwd.path().join("sample.txt"), "from cwd");
+	write_text(&extra.path().join("sample.txt"), "from extra root");
+	let config = cwd.path().join("config.json");
+	write_text(&config, &json!({"roots": [{"path": extra.path()}]}).to_string());
+	for with_config in [false, true] {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-fs"));
+		command.current_dir(cwd.path());
+		if with_config {
+			command.arg("--config").arg(&config);
+		}
+		let mut client = RpcClient::spawn_command(command, &[]);
+		let mut check_read = |configuration: Option<Value>, path: &Path, expected: &str| {
+			if let Some(configuration) = configuration {
+				let response = client.send("initialize", json!({
+					"capabilities": {"experimental": {"configuration": configuration}}
+				}));
+				assert!(response.get("result").is_some(), "{response}");
+			}
+			let response = client.send("tools/call", json!({
+				"name": "read_file", "arguments": {"path": path}
+			}));
+			assert_eq!(response["result"]["structuredContent"]["content"], expected, "{response}");
+		};
+		check_read(None, Path::new("sample.txt"), "from cwd");
+		if with_config {
+			check_read(None, &extra.path().join("sample.txt"), "from extra root");
+		}
+		check_read(Some(json!({"roots": [{"path": extra.path(), "default": true}]})), Path::new("sample.txt"), "from extra root");
+		check_read(Some(json!({"roots": []})), Path::new("sample.txt"), "from cwd");
+	}
+}
+
+#[test]
+fn fallback_root_respects_blocked_nested_roots() {
+	let cwd = tempfile::tempdir().unwrap();
+	let nested = cwd.path().join("nested");
+	write_text(&cwd.path().join("visible.txt"), "marker");
+	write_text(&nested.join("hidden.txt"), "marker");
+	let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-fs"));
+	command.current_dir(cwd.path());
+	let mut client = RpcClient::spawn_command(command, &[]);
+	let init = client.send("initialize", json!({"capabilities": {"experimental": {
+		"configuration": {"roots": [{"path": "nested"}]}
+	}}}));
+	assert!(init.get("result").is_some(), "{init}");
+	let meta = json!({"policy": {"roots": [{"path": "nested", "blocked": true}]}});
+	let read = client.send("tools/call", json!({
+		"name": "read_file", "arguments": {"path": "nested/hidden.txt"}, "_meta": meta
+	}));
+	assert_eq!(read["result"]["isError"], true, "{read}");
+	let find = client.send("tools/call", json!({
+		"name": "find_files", "arguments": {"pattern": "\\.txt$"}, "_meta": meta
+	}));
+	assert_eq!(find["result"]["structuredContent"]["matches"], json!(["visible.txt"]), "{find}");
+	let search = client.send("tools/call", json!({
+		"name": "search_files", "arguments": {"pattern": "marker"}, "_meta": meta
+	}));
+	let files = search["result"]["structuredContent"]["files"].as_array().unwrap();
+	assert_eq!(files.len(), 1, "{search}");
+	assert_eq!(files[0]["path"], "visible.txt", "{search}");
 }
 
 #[test]

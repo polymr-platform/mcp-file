@@ -344,7 +344,8 @@ pub async fn rg_search(
 	root: &Path,
 	root_label: &str,
 	pattern: &str,
-	options: SearchOptions) -> Result<Value> {
+	options: SearchOptions,
+	allows_path: impl Fn(&Path) -> bool) -> Result<Value> {
 	let matcher = build_search_matcher(pattern, options.case_sensitive)?;
 	let overrides = build_search_overrides(root, &options.glob)?;
 	let mut searcher_builder = SearcherBuilder::new();
@@ -384,6 +385,9 @@ pub async fn rg_search(
 			continue;
 		}
 		let path = entry.path();
+		if !allows_path(path) {
+			continue;
+		}
 		let mut sink = SearchSink::default();
 		searcher.search_path(&matcher, path, &mut sink)?;
 		let (matched, chunks) = sink.finish();
@@ -717,7 +721,8 @@ pub async fn find(
 	root: &Path,
 	root_label: &str,
 	pattern: &str,
-	options: FindOptions) -> Result<Value> {
+	options: FindOptions,
+	allows_path: impl Fn(&Path) -> bool) -> Result<Value> {
 	let matcher = build_matcher(pattern, options.glob, options.case_sensitive)?;
 	let exclude_set = build_exclude_set(&options.exclude)?;
 	let mut remaining = options.limit;
@@ -739,7 +744,7 @@ pub async fn find(
 	for entry in builder.build() {
 		let entry = entry?;
 		let path = entry.path();
-		if path == root {
+		if path == root || !allows_path(path) {
 			continue;
 		}
 		if !matches_type(&entry, options.file_type.as_deref())? {

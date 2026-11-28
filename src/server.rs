@@ -404,18 +404,17 @@ pub fn load_config() -> Result<Config> {
 		std::process::exit(0);
 	}
 	let cwd = std::env::current_dir()?;
-	let root = root.unwrap_or_else(|| cwd.to_string_lossy().to_string());
 	let mut roots_input = Vec::new();
-	roots_input.push(
-		RootInput {
-			path: root,
+	if let Some(path) = root {
+		roots_input.push(RootInput {
+			path,
 			default: Some(true),
 			immutable: Vec::new(),
 			deny: Vec::new(),
 			allow: Vec::new(),
 			blocked: None
-		}
-	);
+		});
+	}
 	for value in allowed_roots_raw {
 		if !value.trim().is_empty() {
 			roots_input.push(
@@ -431,7 +430,7 @@ pub fn load_config() -> Result<Config> {
 		}
 	}
 	let roots = build_root_configs(&roots_input, &cwd, false)?;
-	let (roots, default_root, default_root_canon) = finalize_roots(roots)?;
+	let (roots, default_root, default_root_canon) = finalize_roots(roots, &cwd)?;
 	let base = Config {
 		roots,
 		default_root,
@@ -1319,14 +1318,13 @@ fn config_schema() -> Value {
 		"properties": {
 			"roots": {
 				"type": "array",
-				"minItems": 1,
-				"description": "Allowed roots. The default root is used for relative paths.",
+				"description": "Allowed roots. Relative paths use the default root, or the server working directory if none is marked default.",
 				"items": {
 					"type": "object",
 					"additionalProperties": false,
 					"properties": {
 						"path": { "type": "string", "description": "Absolute or root-relative path." },
-						"default": { "type": "boolean", "description": "Exactly one root should be default." },
+						"default": { "type": "boolean", "description": "True when this is the default root." },
 						"immutable": {
 							"type": "array",
 							"items": { "type": "string" },
@@ -1459,8 +1457,7 @@ fn config_schema() -> Value {
 				"description": "OTEL service.name.",
 				"scope": "configuration"
 			}
-		},
-		"required": ["roots"]
+		}
 	})
 }
 
@@ -1478,7 +1475,7 @@ fn apply_config_override(base: Config, value: &Value, cwd: &PathBuf) -> Result<C
 			"roots" => {
 				let inputs = parse_root_inputs(value, false)?;
 				let roots = build_root_configs(&inputs, cwd, false)?;
-				let (roots, default_root, default_root_canon) = finalize_roots(roots)?;
+				let (roots, default_root, default_root_canon) = finalize_roots(roots, cwd)?;
 				next.roots = roots;
 				next.default_root = default_root;
 				next.default_root_canon = default_root_canon;
@@ -1682,16 +1679,25 @@ fn build_root_configs(inputs: &[RootInput], cwd: &PathBuf, allow_blocked: bool) 
 	Ok(roots)
 }
 
-fn finalize_roots(mut roots: Vec<RootConfig>) -> Result<(Vec<RootConfig>, PathBuf, PathBuf)> {
-	if roots.is_empty() {
-		return Err(anyhow!("roots must not be empty"));
-	}
+fn finalize_roots(mut roots: Vec<RootConfig>, cwd: &Path) -> Result<(Vec<RootConfig>, PathBuf, PathBuf)> {
 	let default_count = roots.iter()
 		.filter(|root| root.default)
 		.count();
 	if default_count == 0 {
-		if let Some(first) = roots.first_mut() {
-			first.default = true;
+		let path_canon = cwd.canonicalize()?;
+		if let Some(root) = roots.iter_mut().find(|root| root.path_canon == path_canon) {
+			root.default = true;
+		}
+		else {
+			roots.push(RootConfig {
+				path: cwd.to_path_buf(),
+				path_canon,
+				display: cwd.to_string_lossy().into_owned(),
+				default: true,
+				immutable: Vec::new(),
+				deny: Vec::new(),
+				allow: Vec::new()
+			});
 		}
 	}
 	else if default_count > 1 {
@@ -1747,9 +1753,7 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 		let include_hidden = overrides.include_hidden.unwrap_or(config.include_hidden);
 		return Ok(
 			CallConfig {
-				roots: roots.into_iter()
-					.filter(|root| download || !root.blocked)
-					.collect(),
+				roots,
 				default_root: config.default_root.clone(),
 				allow_escape: false,
 				allow_local_http_urls: overrides.allow_local_http_urls.unwrap_or(config.allow_local_http_urls),
@@ -2021,7 +2025,9 @@ fn requested_scope_for_path(verb: &str, path_param: &str, default_root: &PathBuf
 fn build_roots_output(config: &CallConfig) -> Vec<Value> {
 	let mut roots = BTreeSet::new();
 	for root in &config.roots {
-		roots.insert((root.display.clone(), root.default));
+		if !root.blocked {
+			roots.insert((root.display.clone(), root.default));
+		}
 	}
 	roots.into_iter()
 		.map(|(path, default)| {
@@ -2033,7 +2039,7 @@ fn build_roots_output(config: &CallConfig) -> Vec<Value> {
 		.collect()
 }
 
-fn relative_to_root(root: &PathBuf, path: &PathBuf) -> String {
+fn relative_to_root(root: &Path, path: &Path) -> String {
 	if let Ok(rel) = path.strip_prefix(root) {
 		return rel.to_string_lossy().to_string();
 	}
@@ -2237,7 +2243,7 @@ fn is_path_immutable(root: &CallRoot, rel: &str) -> bool {
 	false
 }
 
-fn resolve_root_param(call: &CallConfig, root_param: &str) -> Result<(PathBuf, Option<usize>, String, String)> {
+fn resolve_root_param(call: &CallConfig, root_param: &str) -> Result<(PathBuf, Option<usize>, String)> {
 	let raw = PathBuf::from(root_param);
 	let candidate = if raw.is_absolute() {
 		raw
@@ -2273,7 +2279,7 @@ fn resolve_root_param(call: &CallConfig, root_param: &str) -> Result<(PathBuf, O
 		else {
 			fs::normalize_relative(root_param)
 		};
-		return Ok((checked, Some(index), root_label, rel));
+		return Ok((checked, Some(index), root_label));
 	}
 	let root_label = if std::path::Path::new(root_param).is_absolute() {
 		root_param.to_string()
@@ -2281,19 +2287,23 @@ fn resolve_root_param(call: &CallConfig, root_param: &str) -> Result<(PathBuf, O
 	else {
 		fs::normalize_relative(root_param)
 	};
-	Ok((checked, None, root_label, String::new()))
+	Ok((checked, None, root_label))
 }
 
 fn is_path_denied_by_scopes(path: &PathBuf, denied_roots: &[PathBuf]) -> bool {
 	denied_roots.iter().any(|root| path.starts_with(root))
 }
 
-fn find_root_for_path(call: &CallConfig, path: &PathBuf) -> Option<usize> {
+fn find_root_for_path(call: &CallConfig, path: &Path) -> Option<usize> {
 	let mut best: Option<(usize, usize)> = None;
 	for (index, root) in call.roots
 		.iter()
 		.enumerate() {
 		if path.starts_with(&root.path_canon) {
+			// A blocked subtree must not fall back to a broader allowed root.
+			if root.blocked {
+				return Some(index);
+			}
 			let depth = root.path_canon
 				.components()
 				.count();
@@ -2306,6 +2316,9 @@ fn find_root_for_path(call: &CallConfig, path: &PathBuf) -> Option<usize> {
 }
 
 fn is_path_allowed(root: &CallRoot, rel: &str) -> bool {
+	if root.blocked {
+		return false;
+	}
 	if rel.is_empty() {
 		return true;
 	}
@@ -2327,85 +2340,38 @@ fn is_path_allowed(root: &CallRoot, rel: &str) -> bool {
 	true
 }
 
-fn filter_find_results(
-	call: &CallConfig,
-	root_index: Option<usize>,
-	root_prefix: &str,
-	value: Value) -> Result<Value> {
+fn is_walk_path_allowed(call: &CallConfig, root_index: Option<usize>, path: &Path, follow: bool) -> bool {
 	let Some(index) = root_index else {
-		return Ok(value);
+		return true;
 	};
 	let root = &call.roots[index];
-	let mut obj = value.as_object()
-		.cloned()
-		.ok_or_else(|| anyhow!("find result must be object"))?;
-	let matches = obj.get("matches")
-		.and_then(Value::as_array)
-		.cloned()
-		.unwrap_or_default();
-	let mut filtered: Vec<Value> = Vec::new();
-	for item in matches {
-		let Some(text) = item.as_str() else {
-			continue;
-		};
-		let combined = if root_prefix.is_empty() || root_prefix == "." {
-			text.to_string()
+	if !is_path_allowed(root, &relative_to_root(&root.path_canon, path)) {
+		return false;
+	}
+	let allows = |path: &Path| {
+		if let Some(index) = find_root_for_path(call, path) {
+			let matched = &call.roots[index];
+			is_path_allowed(matched, &relative_to_root(&matched.path_canon, path))
 		}
 		else {
-			format!("{}/{}", root_prefix.trim_end_matches('/'), text)
-		};
-		if is_path_allowed(root, &combined) {
-			filtered.push(Value::String(text.to_string()));
+			call.allow_escape
 		}
-	}
-	obj.insert("matches".to_string(), Value::Array(filtered.clone()));
-	obj.insert("count".to_string(), Value::Number(filtered.len().into()));
-	Ok(Value::Object(obj))
-}
-
-fn filter_search_results(
-	call: &CallConfig,
-	root_index: Option<usize>,
-	root_prefix: &str,
-	value: Value) -> Result<Value> {
-	let Some(index) = root_index else {
-		return Ok(value);
 	};
-	let root = &call.roots[index];
-	let mut obj = value.as_object()
-		.cloned()
-		.ok_or_else(|| anyhow!("search result must be object"))?;
-	let files = obj.get("files")
-		.and_then(Value::as_array)
-		.cloned()
-		.unwrap_or_default();
-	let mut filtered_files: Vec<Value> = Vec::new();
-	let mut total_matches = 0usize;
-	for file in files {
-		let Some(path) = file.get("path").and_then(Value::as_str) else {
-			continue;
-		};
-		let combined = if root_prefix.is_empty() || root_prefix == "." {
-			path.to_string()
-		}
-		else {
-			format!("{}/{}", root_prefix.trim_end_matches('/'), path)
-		};
-		if is_path_allowed(root, &combined) {
-			if let Some(matches) = file.get("matches").and_then(Value::as_array) {
-				total_matches += matches.len();
+	if !allows(path) {
+		return false;
+	}
+	if follow {
+		match path.canonicalize() {
+			Ok(path) => allows(&path),
+			Err(err) => {
+				tracing::debug!(%err, "could not resolve walk entry");
+				false
 			}
-			else if let Some(count) = file.get("count").and_then(Value::as_u64) {
-				total_matches += count as usize;
-			}
-			filtered_files.push(file);
 		}
 	}
-	obj.insert("files".to_string(), Value::Array(filtered_files.clone()));
-	obj.insert("count".to_string(), Value::Number(filtered_files.len().into()));
-	obj.insert("total_files".to_string(), Value::Number(filtered_files.len().into()));
-	obj.insert("total_matches".to_string(), Value::Number(total_matches.into()));
-	Ok(Value::Object(obj))
+	else {
+		true
+	}
 }
 
 fn error_code(message: &str) -> &'static str {
@@ -3066,7 +3032,7 @@ async fn execute_tool(
 				let root_param = args.get("root")
 					.and_then(Value::as_str)
 					.unwrap_or(".");
-				let (root_path, root_index, root_label, root_rel) = resolve_root_param(&call_config, root_param)
+				let (root_path, root_index, root_label) = resolve_root_param(&call_config, root_param)
 					.map_err(
 						|err| {
 							if err.downcast_ref::<DeniedScopeError>().is_some() {
@@ -3119,18 +3085,13 @@ async fn execute_tool(
 					summary_top: call_config.search_summary_top,
 					include_hidden
 				};
-				let result = fs::rg_search(
+				fs::rg_search(
 					&root_path,
 					&root_label,
 					pattern,
-					options
-				).await?;
-				filter_search_results(
-					&call_config,
-					root_index,
-					&root_rel,
-					result
-				)
+					options,
+					|path| is_walk_path_allowed(&call_config, root_index, path, false)
+				).await
 			}
 		).await,
 		"find_files" => run_tool(
@@ -3144,7 +3105,7 @@ async fn execute_tool(
 				let root_param = args.get("root")
 					.and_then(Value::as_str)
 					.unwrap_or(".");
-				let (root_path, root_index, root_label, root_rel) = resolve_root_param(&call_config, root_param)
+				let (root_path, root_index, root_label) = resolve_root_param(&call_config, root_param)
 					.map_err(
 						|err| {
 							if err.downcast_ref::<DeniedScopeError>().is_some() {
@@ -3214,18 +3175,13 @@ async fn execute_tool(
 					limit,
 					offset
 				};
-				let result = fs::find(
+				fs::find(
 					&root_path,
 					&root_label,
 					pattern,
-					options
-				).await?;
-				filter_find_results(
-					&call_config,
-					root_index,
-					&root_rel,
-					result
-				)
+					options,
+					|path| is_walk_path_allowed(&call_config, root_index, path, follow)
+				).await
 			}
 		).await,
 		"read_file_binary" => run_tool(
