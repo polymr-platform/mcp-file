@@ -13,7 +13,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        include:
+          - os: ubuntu-24.04
+            asset: mcp-fs-linux-x86_64.tar.gz
+            arch: x86_64
+            machine: Advanced Micro Devices X86-64
+          - os: ubuntu-24.04-arm
+            asset: mcp-fs-linux-arm64.tar.gz
+            arch: aarch64
+            machine: AArch64
+          - os: macos-latest
+            asset: mcp-fs-macos.tar.gz
+          - os: windows-latest
+            asset: mcp-fs-windows.zip
 
     steps:
       - name: Checkout
@@ -23,24 +35,53 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --locked
 
-      - name: Package artifact (linux/macos)
+      - name: Verify and package artifact (linux/macos)
         if: runner.os != 'Windows'
+        shell: bash
+        env:
+          ASSET: ${{ matrix.asset }}
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
         run: |
+          bin=target/release/mcp-fs
+          test -x "$bin"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            test "$(uname -m)" = "$ARCH"
+            test "$(LC_ALL=C readelf -h "$bin" | awk -F ': *' '/Machine:/ {print $2}')" = "$MACHINE"
+            LC_ALL=C readelf -lW "$bin" | grep 'Requesting program interpreter: /.*ld-linux'
+          else
+            file -b "$bin" | grep -F "Mach-O 64-bit executable $(uname -m)"
+          fi
+          "$bin" --print-config-schema | jq -e '.type == "object" and (.properties.roots.type == "array")'
           mkdir -p dist
-          os_name=$(printf '%s' "${{ runner.os }}" | tr '[:upper:]' '[:lower:]')
-          tar -C target/release -czf "dist/mcp-fs-${os_name}.tar.gz" mcp-fs
+          tar -C target/release -czf "dist/$ASSET" mcp-fs
 
-      - name: Package artifact (windows)
+      - name: Verify and package artifact (windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          ASSET: ${{ matrix.asset }}
         run: |
+          $bin = 'target\release\mcp-fs.exe'
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $bin).Path)
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ($env:RUNNER_ARCH -ne 'X64' -or [BitConverter]::ToUInt16($bytes, 0) -ne 0x5a4d -or
+              [BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, ($pe + 4)) -ne 0x8664) {
+            throw 'Expected a Windows x64 PE executable'
+          }
+          $schema = & $bin --print-config-schema | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $schema.type -ne 'object' -or $schema.properties.roots.type -ne 'array') {
+            throw 'Configuration schema smoke test failed'
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $os = "${{ runner.os }}".ToLower()
-          Compress-Archive -Path target\release\mcp-fs.exe -DestinationPath "dist\mcp-fs-$os.zip"
+          Compress-Archive -Path $bin -DestinationPath "dist\$env:ASSET"
 
       - name: Upload release assets
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          files: dist/${{ matrix.asset }}
+          fail_on_unmatched_files: true
+          overwrite_files: false

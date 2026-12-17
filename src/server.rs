@@ -1,6 +1,6 @@
 use crate::{download, fs};
 use crate::protocol::{Request, Response};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider as _;
@@ -9,6 +9,7 @@ use opentelemetry_sdk::resource::Resource;
 use opentelemetry_sdk::trace as sdktrace;
 use opentelemetry_semantic_conventions::resource as semconv;
 use regex::Regex;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
@@ -77,6 +78,7 @@ pub struct RootConfig {
 	pub immutable: Vec<String>,
 	pub deny: Vec<String>,
 	pub allow: Vec<String>,
+	workspace_parent: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -94,11 +96,13 @@ struct CallRoot {
 	deny_set: Option<GlobSet>,
 	allow_set: Option<GlobSet>,
 	policy_allow_set: Option<GlobSet>,
+	workspace_parent: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
 struct CallConfig {
 	roots: Vec<CallRoot>,
+	canonical_policy_paths: bool,
 	default_root: PathBuf,
 	allow_escape: bool,
 	allow_local_http_urls: bool,
@@ -126,6 +130,7 @@ struct CallConfig {
 #[derive(Clone, Debug)]
 pub struct Config {
 	pub roots: Vec<RootConfig>,
+	workspace_roots: Vec<RootConfig>,
 	pub default_root: PathBuf,
 	pub default_root_canon: PathBuf,
 	pub allow_escape: bool,
@@ -404,6 +409,11 @@ pub fn load_config() -> Result<Config> {
 		std::process::exit(0);
 	}
 	let cwd = std::env::current_dir()?;
+	let workspace_roots = match std::env::var("POLYMR_FILE_ROOTS") {
+		Ok(value) => parse_workspace_roots(&value).context("invalid POLYMR_FILE_ROOTS")?,
+		Err(std::env::VarError::NotPresent) => Vec::new(),
+		Err(err) => return Err(err).context("invalid POLYMR_FILE_ROOTS: expected UTF-8 JSON"),
+	};
 	let mut roots_input = Vec::new();
 	if let Some(path) = root {
 		roots_input.push(RootInput {
@@ -430,9 +440,10 @@ pub fn load_config() -> Result<Config> {
 		}
 	}
 	let roots = build_root_configs(&roots_input, &cwd, false)?;
-	let (roots, default_root, default_root_canon) = finalize_roots(roots, &cwd)?;
+	let (roots, default_root, default_root_canon) = finalize_roots(roots, &cwd, &workspace_roots)?;
 	let base = Config {
 		roots,
+		workspace_roots,
 		default_root,
 		default_root_canon,
 		allow_escape,
@@ -1475,7 +1486,7 @@ fn apply_config_override(base: Config, value: &Value, cwd: &PathBuf) -> Result<C
 			"roots" => {
 				let inputs = parse_root_inputs(value, false)?;
 				let roots = build_root_configs(&inputs, cwd, false)?;
-				let (roots, default_root, default_root_canon) = finalize_roots(roots, cwd)?;
+				let (roots, default_root, default_root_canon) = finalize_roots(roots, cwd, &next.workspace_roots)?;
 				next.roots = roots;
 				next.default_root = default_root;
 				next.default_root_canon = default_root_canon;
@@ -1646,6 +1657,43 @@ fn parse_string_list(value: &Value, label: &str) -> Result<Vec<String>> {
 	)
 }
 
+fn parse_workspace_roots(value: &str) -> Result<Vec<RootConfig>> {
+	#[derive(Deserialize)]
+	#[serde(untagged, deny_unknown_fields)]
+	enum WorkspaceRoot {
+		Entry { path: String, primary: bool },
+	}
+
+	let entries: Vec<WorkspaceRoot> = serde_json::from_str(value)
+		.context("expected a JSON array of {path, primary} objects")?;
+	anyhow::ensure!(
+		entries.iter().filter(|entry| matches!(entry, WorkspaceRoot::Entry { primary: true, .. })).count() == 1,
+		"expected exactly one primary root"
+	);
+	entries.into_iter().enumerate().map(|(index, WorkspaceRoot::Entry { path, .. })| {
+		let path = PathBuf::from(path);
+		anyhow::ensure!(path.is_absolute(), "entry {index}: path must be absolute");
+		let path_canon = path.canonicalize().with_context(|| format!("entry {index}: cannot resolve directory {}", path.display()))?;
+		anyhow::ensure!(path_canon.is_dir(), "entry {index}: path must be a directory");
+		let path = if path.components().any(|part| part == Component::ParentDir) {
+			path_canon.clone()
+		}
+		else {
+			fs::normalize_path(&path)
+		};
+		Ok(RootConfig {
+			display: path.to_string_lossy().into_owned(),
+			path,
+			path_canon,
+			default: false,
+			immutable: Vec::new(),
+			deny: Vec::new(),
+			allow: Vec::new(),
+			workspace_parent: None,
+		})
+	}).collect()
+}
+
 fn build_root_configs(inputs: &[RootInput], cwd: &PathBuf, allow_blocked: bool) -> Result<Vec<RootConfig>> {
 	let mut roots = Vec::new();
 	for input in inputs {
@@ -1672,14 +1720,15 @@ fn build_root_configs(inputs: &[RootInput], cwd: &PathBuf, allow_blocked: bool) 
 				default: input.default.unwrap_or(false),
 				immutable: input.immutable.clone(),
 				deny: input.deny.clone(),
-				allow: input.allow.clone()
+				allow: input.allow.clone(),
+				workspace_parent: None,
 			}
 		);
 	}
 	Ok(roots)
 }
 
-fn finalize_roots(mut roots: Vec<RootConfig>, cwd: &Path) -> Result<(Vec<RootConfig>, PathBuf, PathBuf)> {
+fn finalize_roots(mut roots: Vec<RootConfig>, cwd: &Path, workspace_roots: &[RootConfig]) -> Result<(Vec<RootConfig>, PathBuf, PathBuf)> {
 	let default_count = roots.iter()
 		.filter(|root| root.default)
 		.count();
@@ -1696,7 +1745,8 @@ fn finalize_roots(mut roots: Vec<RootConfig>, cwd: &Path) -> Result<(Vec<RootCon
 				default: true,
 				immutable: Vec::new(),
 				deny: Vec::new(),
-				allow: Vec::new()
+				allow: Vec::new(),
+				workspace_parent: None,
 			});
 		}
 	}
@@ -1714,6 +1764,18 @@ fn finalize_roots(mut roots: Vec<RootConfig>, cwd: &Path) -> Result<(Vec<RootCon
 		}
 		warn!("multiple default roots configured; using the first and clearing the rest");
 	}
+	if !workspace_roots.is_empty() {
+		let mut deduped: Vec<RootConfig> = Vec::new();
+		for root in roots {
+			if let Some(existing) = deduped.iter_mut().find(|existing| existing.path_canon == root.path_canon) {
+				existing.default |= root.default;
+			}
+			else {
+				deduped.push(root);
+			}
+		}
+		roots = deduped;
+	}
 	let default_root = roots.iter()
 		.find(|root| root.default)
 		.map(|root| root.path.clone())
@@ -1722,6 +1784,19 @@ fn finalize_roots(mut roots: Vec<RootConfig>, cwd: &Path) -> Result<(Vec<RootCon
 		.find(|root| root.default)
 		.map(|root| root.path_canon.clone())
 		.ok_or_else(|| anyhow!("default root missing"))?;
+	let configured_root_count = roots.len();
+	for workspace_root in workspace_roots {
+		if roots.iter().any(|root| root.path_canon == workspace_root.path_canon) {
+			continue;
+		}
+		let mut root = workspace_root.clone();
+		// An inherited child must not shadow the most specific configured ancestor.
+		root.workspace_parent = roots[..configured_root_count].iter().enumerate()
+			.filter(|(_, parent)| root.path_canon.starts_with(&parent.path_canon))
+			.max_by_key(|(index, parent)| (parent.path_canon.components().count(), std::cmp::Reverse(*index)))
+			.map(|(index, _)| index);
+		roots.push(root);
+	}
 	Ok((roots, default_root, default_root_canon))
 }
 
@@ -1754,6 +1829,7 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 		return Ok(
 			CallConfig {
 				roots,
+				canonical_policy_paths: !config.workspace_roots.is_empty(),
 				default_root: config.default_root.clone(),
 				allow_escape: false,
 				allow_local_http_urls: overrides.allow_local_http_urls.unwrap_or(config.allow_local_http_urls),
@@ -1796,7 +1872,8 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 					policy_immutable_set: None,
 					deny_set: None,
 					allow_set: None,
-					policy_allow_set: None
+					policy_allow_set: None,
+					workspace_parent: None,
 				}
 			);
 		}
@@ -1804,6 +1881,7 @@ fn resolve_call_config(config: &Config, meta: &Value, tool: &str) -> Result<Call
 	Ok(
 		CallConfig {
 			roots,
+			canonical_policy_paths: !config.workspace_roots.is_empty(),
 			default_root: config.default_root.clone(),
 			allow_escape: config.allow_escape,
 			allow_local_http_urls: config.allow_local_http_urls,
@@ -1845,7 +1923,8 @@ fn build_call_root(root: &RootConfig) -> Result<CallRoot> {
 			policy_immutable_set: None,
 			deny_set: build_glob_set(&root.deny)?,
 			allow_set: build_glob_set(&root.allow)?,
-			policy_allow_set: None
+			policy_allow_set: None,
+			workspace_parent: root.workspace_parent,
 		}
 	)
 }
@@ -2097,9 +2176,7 @@ fn resolve_path_for_call(call: &CallConfig, path_param: &str) -> Result<Resolved
 		}
 	}
 	if let Some(index) = root_index {
-		let root = &call.roots[index];
-		let rel = relative_to_root(&root.path, &checked);
-		if !is_path_allowed(root, &rel) {
+		if !is_resolved_path_allowed(call, index, &checked, call.canonical_policy_paths) {
 			return Err(anyhow!("path blocked by policy"));
 		}
 	}
@@ -2218,9 +2295,10 @@ fn ensure_writable_root(call: &CallConfig, resolved: &ResolvedPath) -> Result<()
 	let Some(index) = resolved.root_index else {
 		return Ok(());
 	};
-	let root = &call.roots[index];
-	let rel = relative_to_root(&root.path, &resolved.absolute);
-	if is_path_immutable(root, &rel) {
+	if applicable_roots(call, index).any(|root| {
+		let base = if call.canonical_policy_paths { &root.path_canon } else { &root.path };
+		is_path_immutable(root, &relative_to_root(base, &resolved.absolute))
+	}) {
 		return Err(anyhow!("path is immutable; write operations are not allowed"));
 	}
 	Ok(())
@@ -2268,9 +2346,7 @@ fn resolve_root_param(call: &CallConfig, root_param: &str) -> Result<(PathBuf, O
 		}
 	}
 	if let Some(index) = root_index {
-		let root = &call.roots[index];
-		let rel = relative_to_root(&root.path, &checked);
-		if !is_path_allowed(root, &rel) {
+		if !is_resolved_path_allowed(call, index, &checked, call.canonical_policy_paths) {
 			return Err(anyhow!("root blocked by policy"));
 		}
 		let root_label = if std::path::Path::new(root_param).is_absolute() {
@@ -2340,18 +2416,28 @@ fn is_path_allowed(root: &CallRoot, rel: &str) -> bool {
 	true
 }
 
+fn applicable_roots(call: &CallConfig, index: usize) -> impl Iterator<Item = &CallRoot> {
+	let root = &call.roots[index];
+	std::iter::once(root).chain(root.workspace_parent.map(|parent| &call.roots[parent]))
+}
+
+fn is_resolved_path_allowed(call: &CallConfig, index: usize, path: &Path, canonical: bool) -> bool {
+	applicable_roots(call, index).all(|root| {
+		let base = if canonical { &root.path_canon } else { &root.path };
+		is_path_allowed(root, &relative_to_root(base, path))
+	})
+}
+
 fn is_walk_path_allowed(call: &CallConfig, root_index: Option<usize>, path: &Path, follow: bool) -> bool {
 	let Some(index) = root_index else {
 		return true;
 	};
-	let root = &call.roots[index];
-	if !is_path_allowed(root, &relative_to_root(&root.path_canon, path)) {
+	if !is_resolved_path_allowed(call, index, path, true) {
 		return false;
 	}
 	let allows = |path: &Path| {
 		if let Some(index) = find_root_for_path(call, path) {
-			let matched = &call.roots[index];
-			is_path_allowed(matched, &relative_to_root(&matched.path_canon, path))
+			is_resolved_path_allowed(call, index, path, true)
 		}
 		else {
 			call.allow_escape

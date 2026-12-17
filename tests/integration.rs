@@ -26,6 +26,7 @@ impl RpcClient {
 			.env_remove("MCP_ROOT")
 			.env_remove("MCP_CONFIG")
 			.env_remove("MCP_ALLOWED_ROOTS")
+			.env_remove("POLYMR_FILE_ROOTS")
 			.env("MCP_ALLOW_ESCAPE", "false")
 			.env("MCP_OTEL_ENABLED", "false")
 			.stdin(Stdio::piped())
@@ -133,6 +134,194 @@ fn working_directory_is_the_fallback_default_root() {
 		}
 		check_read(Some(json!({"roots": [{"path": extra.path(), "default": true}]})), Path::new("sample.txt"), "from extra root");
 		check_read(Some(json!({"roots": []})), Path::new("sample.txt"), "from cwd");
+	}
+}
+
+fn assert_workspace_roots(client: &mut RpcClient, expected: &[(&Path, bool)]) {
+	let response = client.send("tools/call", json!({"name": "list_roots", "arguments": {}}));
+	let roots = response["result"]["structuredContent"]["roots"].as_array().expect("roots");
+	assert_eq!(roots.len(), expected.len(), "{response}");
+	for (path, default) in expected {
+		assert!(roots.contains(&json!({"path": path, "default": default})), "{response}");
+	}
+}
+
+fn assert_workspace_read(client: &mut RpcClient, path: &Path, expected: &str) {
+	let response = client.send("tools/call", json!({"name": "read_file", "arguments": {"path": path}}));
+	assert_eq!(response["result"]["structuredContent"]["content"], expected, "{response}");
+}
+
+#[test]
+fn polymr_file_roots_primary_only_uses_cwd_unless_explicit_root_is_set() {
+	let base = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+	let primary = base.path().join("primary");
+	let other = base.path().join("other");
+	write_text(&primary.join("sample.txt"), "workspace");
+	write_text(&other.join("sample.txt"), "other");
+	let roots = json!([{"path": primary, "primary": true}]).to_string();
+	for (cwd, explicit, expected, content) in [
+		(&primary, None, &primary, "workspace"),
+		(&other, None, &other, "other"),
+		(&primary, Some(&other), &other, "other"),
+	] {
+		let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-fs"));
+		command.current_dir(cwd);
+		if let Some(root) = explicit {
+			command.arg("--root").arg(root);
+		}
+		let mut client = RpcClient::spawn_command(command, &[("POLYMR_FILE_ROOTS", &roots)]);
+		if expected == &primary {
+			assert_workspace_roots(&mut client, &[(&primary, true)]);
+		}
+		else {
+			assert_workspace_roots(&mut client, &[(&primary, false), (&other, true)]);
+		}
+		assert_workspace_read(&mut client, Path::new("sample.txt"), content);
+		assert_workspace_read(&mut client, &primary.join("sample.txt"), "workspace");
+	}
+}
+
+#[test]
+fn polymr_file_roots_survive_config_and_initialize_precedence() {
+	let base = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+	let primary = base.path().join("primary");
+	let linked = base.path().join("linked files, notes");
+	let extra = base.path().join("extra");
+	let configured = base.path().join("configured");
+	for (path, content) in [(&primary, "workspace"), (&linked, "linked"), (&extra, "extra"), (&configured, "config")] {
+		write_text(&path.join("sample.txt"), content);
+	}
+	let roots = json!([
+		{"path": linked, "primary": false}, {"path": primary, "primary": true}, {"path": linked.join("."), "primary": false}
+	]).to_string();
+	let config = base.path().join("config.json");
+	write_text(&config, &json!({"roots": [{"path": configured, "default": true}]}).to_string());
+	let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-fs"));
+	command.current_dir(&primary);
+	let envs = [("POLYMR_FILE_ROOTS", roots.as_str()), ("MCP_ALLOWED_ROOTS", extra.to_str().unwrap())];
+	{
+		let mut legacy = Command::new(env!("CARGO_BIN_EXE_mcp-fs"));
+		legacy.current_dir(&primary);
+		let mut legacy = RpcClient::spawn_command(legacy, &envs[1..]);
+		assert_workspace_roots(&mut legacy, &[(&primary, true), (&extra, false)]);
+	}
+	{
+		let mut additive = RpcClient::spawn_command(command, &envs);
+		assert_workspace_roots(&mut additive, &[(&primary, true), (&extra, false), (&linked, false)]);
+	}
+	let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-fs"));
+	command.current_dir(&primary).arg("--config").arg(&config);
+	let mut client = RpcClient::spawn_command(command, &envs);
+	assert_workspace_roots(&mut client, &[(&configured, true), (&primary, false), (&linked, false)]);
+	assert_workspace_read(&mut client, Path::new("sample.txt"), "config");
+	assert_workspace_read(&mut client, &linked.join("sample.txt"), "linked");
+
+	for (roots, expected, content) in [
+		(json!([{"path": extra, "default": true}]), vec![(extra.as_path(), true), (&primary, false), (&linked, false)], "extra"),
+		(json!([]), vec![(primary.as_path(), true), (&linked, false)], "workspace"),
+	] {
+		let response = client.send("initialize", json!({
+			"capabilities": {"experimental": {"configuration": {"roots": roots}}}
+		}));
+		assert!(response.get("result").is_some(), "{response}");
+		assert_workspace_roots(&mut client, &expected);
+		assert_workspace_read(&mut client, Path::new("sample.txt"), content);
+		assert_workspace_read(&mut client, &primary.join("sample.txt"), "workspace");
+		assert_workspace_read(&mut client, &linked.join("sample.txt"), "linked");
+	}
+}
+
+#[test]
+fn polymr_file_roots_keep_configured_immutability_for_duplicates_and_children() {
+	let base = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+	let configured = base.path().join("configured");
+	let nested = configured.join("nested");
+	let sample = configured.join("sample.txt");
+	let nested_sample = nested.join("sample.txt");
+	write_text(&sample, "original");
+	write_text(&nested_sample, "original");
+	write_text(&nested.join("hidden.txt"), "hidden");
+	#[cfg(unix)]
+	let duplicate = {
+		let alias = base.path().join("alias");
+		std::os::unix::fs::symlink(&configured, &alias).unwrap();
+		alias
+	};
+	#[cfg(not(unix))]
+	let duplicate = configured.join(".");
+	let roots = json!([{"path": configured, "primary": true}, {"path": nested, "primary": false}]).to_string();
+	let config = base.path().join("config.json");
+	write_text(&config, &json!({"roots": [{
+		"path": duplicate, "default": true, "immutable": ["sample.txt", "nested/sample.txt"], "deny": ["nested/hidden.txt"]
+	}]}).to_string());
+	let mut command = Command::new(env!("CARGO_BIN_EXE_mcp-fs"));
+	command.current_dir(&configured).arg("--config").arg(&config);
+	let mut client = RpcClient::spawn_command(command, &[("POLYMR_FILE_ROOTS", &roots)]);
+	let assert_immutable = |client: &mut RpcClient, path: &Path| {
+		let response = client.send("tools/call", json!({
+			"name": "write_file", "arguments": {"path": path, "content": "changed"}
+		}));
+		assert_eq!(response["result"]["structuredContent"]["code"], "PATH_IMMUTABLE", "{response}");
+		assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+	};
+	let configured_display = if cfg!(unix) { duplicate.as_path() } else { configured.as_path() };
+	assert_workspace_roots(&mut client, &[(configured_display, true), (&nested, false)]);
+	assert_immutable(&mut client, &sample);
+	assert_immutable(&mut client, &nested_sample);
+	let response = client.send("tools/call", json!({
+		"name": "read_file", "arguments": {"path": nested.join("hidden.txt")}
+	}));
+	assert_eq!(response["result"]["isError"], true, "{response}");
+	assert!(response["result"]["structuredContent"]["message"].as_str().unwrap().contains("path blocked by policy"), "{response}");
+
+	let response = client.send("initialize", json!({"capabilities": {"experimental": {"configuration": {"roots": [
+		{"path": configured, "default": true, "immutable": ["nested/sample.txt"]}
+	]}}}}));
+	assert!(response.get("result").is_some(), "{response}");
+	assert_workspace_roots(&mut client, &[(&configured, true), (&nested, false)]);
+	assert_immutable(&mut client, &nested_sample);
+}
+
+#[test]
+fn polymr_file_roots_rejects_malformed_supplied_values() {
+	let base = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+	let file = base.path().join("sample.txt");
+	write_text(&file, "not a directory");
+	let path = base.path();
+	let cases = [
+		(String::new(), "expected a JSON array"),
+		("not JSON".into(), "expected a JSON array"),
+		(json!({"path": path, "primary": true}).to_string(), "expected a JSON array"),
+		(json!([[path, true]]).to_string(), "expected a JSON array"),
+		(json!([{"path": path}]).to_string(), "expected a JSON array"),
+		(json!([{"path": path, "primary": "true"}]).to_string(), "expected a JSON array"),
+		(json!([{"path": 123, "primary": true}]).to_string(), "expected a JSON array"),
+		(json!([{"path": path, "primary": true, "default": true}]).to_string(), "expected a JSON array"),
+		(json!([]).to_string(), "exactly one primary"),
+		(json!([{"path": path, "primary": false}]).to_string(), "exactly one primary"),
+		(json!([{"path": path, "primary": true}, {"path": path, "primary": true}]).to_string(), "exactly one primary"),
+		(json!([{"path": path, "primary": true}, {"path": "relative", "primary": false}]).to_string(), "path must be absolute"),
+		(json!([{"path": path.join("missing"), "primary": true}]).to_string(), "cannot resolve directory"),
+		(json!([{"path": file, "primary": true}]).to_string(), "path must be a directory"),
+	];
+	for (value, expected) in cases {
+		let output = Command::new(env!("CARGO_BIN_EXE_mcp-fs"))
+			.current_dir(path).env_remove("MCP_CONFIG").env_remove("MCP_ROOT")
+			.env("POLYMR_FILE_ROOTS", &value).output().unwrap();
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		assert!(!output.status.success() && output.stdout.is_empty(), "{value}: {output:?}");
+		assert!(stderr.contains("invalid POLYMR_FILE_ROOTS") && stderr.contains(expected), "{value}: {stderr}");
+	}
+	#[cfg(unix)]
+	{
+		use std::os::unix::ffi::OsStrExt;
+
+		let output = Command::new(env!("CARGO_BIN_EXE_mcp-fs"))
+			.current_dir(path).env_remove("MCP_CONFIG").env_remove("MCP_ROOT")
+			.env("POLYMR_FILE_ROOTS", std::ffi::OsStr::from_bytes(b"\xff")).output().unwrap();
+		let stderr = String::from_utf8_lossy(&output.stderr);
+		assert!(!output.status.success() && output.stdout.is_empty(), "{output:?}");
+		assert!(stderr.contains("invalid POLYMR_FILE_ROOTS: expected UTF-8 JSON"), "{stderr}");
 	}
 }
 

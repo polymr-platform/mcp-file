@@ -50,6 +50,7 @@ Environment variables:
 
 - `MCP_ROOT`: same as `--root`
 - `MCP_ALLOWED_ROOTS`: comma-separated list of additional allowed roots
+- `POLYMR_FILE_ROOTS`: optional Polymr workspace roots as a UTF-8 JSON array (see below)
 - `MCP_ALLOW_ESCAPE`: `1|true|yes` to allow escape
 - `MCP_CONFIG`: JSON config file to override env/defaults
 - `MCP_FIND_LIMIT`: same as `--find-limit`
@@ -78,7 +79,15 @@ Configuration sources are merged in this order (see SEP-1596 for config schema b
 3. `initialize` params via `capabilities.experimental.configuration`
 4. Per-call `_meta.policy` overrides and restrictions
 
-When a JSON config or `initialize` configuration supplies `roots`, it replaces the previous list. If the list is empty or no entry has `default: true`, relative paths use the server's startup working directory. Other configured roots remain available by absolute path.
+When a JSON config or `initialize` configuration supplies `roots`, it replaces the previous server-configured list, not the inherited Polymr roots. If the list is empty or no entry has `default: true`, relative paths use the server's startup working directory. Other roots remain available by absolute path.
+
+When set, `POLYMR_FILE_ROOTS` must be a UTF-8 JSON array of objects with exactly two fields: `path` (an absolute path to an existing directory) and `primary` (a boolean). Exactly one entry must have `primary: true`, including when the array contains just one root. For example:
+
+```json
+[{"path":"/workspace/main","primary":true},{"path":"/workspace/shared files, notes","primary":false}]
+```
+
+All entries, including the primary, are added to the effective roots. Canonical duplicates are listed once; server-configured settings win over inherited entries, and inherited children do not bypass their most specific configured ancestor's restrictions. `primary` is metadata only: it neither changes the process working directory nor selects the default root. Polymr normally starts the process in the main workspace directory, but an explicitly configured default still takes precedence. Invalid supplied values fail startup. If the variable is unset, root handling and `MCP_ALLOWED_ROOTS` are unchanged.
 
 The configuration schema is available in the initialize response (`configSchema`) and via `--print-config-schema`.
 JSON config and initialize configuration use `image_max_bytes`, `image_batch_max_bytes`, `audio_max_bytes`, `audio_batch_max_bytes`, `video_max_bytes`, `video_batch_max_bytes`, `pdf_max_bytes`, and `pdf_batch_max_bytes` (positive integer raw byte counts). Unlike text read limits, `0` and `null` are invalid; none can disable the cap or be overridden by per-call policy. Each media batch cap applies only to its own type, independently of text byte limits.
